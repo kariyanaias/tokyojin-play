@@ -1,0 +1,3288 @@
+// 東京人への道（統合版）
+// 駅・交差点・通りを1枚の地図で覚える。地点ごとに「段階」を持ち、段階が出題の形を決める（プレイヤーは形を選ばない）。
+//
+//   段階0 提示     … 地図に名前と位置を見せる（初めて出会ったとき。4択で外したときも、もう一度）
+//   段階1 認識     … 4択（提示のあと、ほかの問題を数問挟んでから）。2回正解で段階3へ。外したら段階0へ
+//   段階2 位置     … 置く（段階1以降と並行。駅と交差点だけ）。1回目は画面の中央に初期ピンがあり、ドラッグかタップで動かす
+//   段階3 産出     … 名前を入力（「ヒント」ボタンで頭文字と文字数、入力の途中で候補。使うと「ヒントあり」）
+//                    ヒントなしで正解し、置く問題を1回以上やっていたら段階4（＝覚えた）
+//   段階4 産出     … 入力だけ。3回続けて正解で段階5。外したら段階3へ
+//   段階5          … 入力だけ（テストに出す段階）。外したら段階4へ
+//   テスト         … メニューから。範囲と問題数を選び、制限時間つきで入力。外した地点は復習に回し、段階を戻す
+//
+// 「覚えた」は段階4以上（入力で1回以上正解したか、「もう知ってた」を押した地点）。
+// 置く問題の精度（ずれ・ぼやけ・自己ベスト）は「覚えた」とは別に記録し、判定には使わない。
+(() => {
+  "use strict";
+
+  const NS = "http://www.w3.org/2000/svg";
+  const $ = id => document.getElementById(id);
+  const { P, fmt, ease, dirOf, Grid, STATIONS, MAJOR, ROADS, RBY } = window.P1_PREP;
+  const unP = P.inv;
+  const C = window.TOKYO_CONFIG;
+  const TN = window.TNorm;
+  // phone.html（パソコンでスマホの大きさを確かめる）から開いたときは、本番と別の記録を使う（2026-12-11 開発者の希望）
+  const PHONE_TEST = new URLSearchParams(location.search).has("phone");
+  const STORE_KEY = PHONE_TEST ? "tokyojin.phonetest.v1" : "tokyojin.main.v1";
+  const KIND = {
+    station: { label: "駅", this: "この駅", color: "#2a2724" },
+    x: { label: "交差点", this: "この交差点", color: "#b88a2a" },
+    road: { label: "通り", this: "この通り", color: "#c0392b" },
+    exit: { label: "出口", this: "この出口", color: "#5b6f8a" },
+    facility: { label: "施設", this: "この施設", color: "#7a5a8c" },
+    ic: { label: "IC・JCT", this: "このIC・JCT", color: "#2f7d5b" },
+  };
+  const esc = t => String(t == null ? "" : t).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+  const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+  // ---------- 地図の背景（交差点版と同じ） ----------
+  const svg = $("map");
+  const G = {};
+  for (const id of ["outline", "land", "base", "wards", "hl", "roads", "fb", "marks", "labels"]) G[id] = $("g-" + id);
+  const bounds = { x0: 1e12, y0: 1e12, x1: -1e12, y1: -1e12 };
+  const WARDS = [], WARD_D = {};
+  for (const a of window.TOKYO_AREAS) {
+    let d = "";
+    for (const ring of a.rings) {
+      ring.forEach(([lon, lat], i) => {
+        const [x, y] = P(lon, lat);
+        bounds.x0 = Math.min(bounds.x0, x); bounds.x1 = Math.max(bounds.x1, x);
+        bounds.y0 = Math.min(bounds.y0, y); bounds.y1 = Math.max(bounds.y1, y);
+        d += (i ? "L" : "M") + x.toFixed(0) + " " + y.toFixed(0);
+      });
+      d += "Z";
+    }
+    WARD_D[a.name] = d;
+    for (const [g, cls] of [[G.outline, "outline"], [G.land, "land"], [G.wards, "ward"]]) {
+      const p = document.createElementNS(NS, "path");
+      p.setAttribute("d", d); p.setAttribute("class", cls); g.appendChild(p);
+    }
+    const ring = a.rings.reduce((p, r) => r.length > p.length ? r : p, a.rings[0]);
+    let sx = 0, sy = 0;
+    for (const [lon, lat] of ring) { const [x, y] = P(lon, lat); sx += x; sy += y; }
+    WARDS.push({ name: a.name, x: sx / ring.length, y: sy / ring.length });
+  }
+  // 制覇した区の塗り（覚えた地点のまわりを、区の形で切り抜いて塗る）
+  G.paint = document.createElementNS(NS, "g"); G.paint.id = "g-paint"; G.land.after(G.paint);
+  const defs = document.createElementNS(NS, "defs"); svg.insertBefore(defs, svg.firstChild);
+  const CLIP = {};
+  Object.keys(WARD_D).forEach((w, i) => {
+    const cp = document.createElementNS(NS, "clipPath"); cp.id = "clip-w" + i;
+    const pa = document.createElementNS(NS, "path"); pa.setAttribute("d", WARD_D[w]); cp.appendChild(pa); defs.appendChild(cp);
+    CLIP[w] = "url(#clip-w" + i + ")";
+  });
+  const BASE = window.X_BASE;
+  const BASE_LINES = {};
+  for (const [k, list] of Object.entries(BASE.layers)) {
+    BASE_LINES[k] = list.map(a => {
+      const pts = [[a[1], a[2]]];
+      for (let i = 3; i < a.length; i += 2) { const p = pts[pts.length - 1]; pts.push([p[0] + a[i], p[1] + a[i + 1]]); }
+      return { n: a[0], pts };
+    });
+    // マス目（一辺 BASE_CELL）ごとに1本の path にまとめる。描画側が画面外のマスを丸ごと飛ばせる
+    const BASE_CELL = 3000, cells = new Map();
+    for (const l of BASE_LINES[k]) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const q of l.pts) { if (q[0] < x0) x0 = q[0]; if (q[0] > x1) x1 = q[0]; if (q[1] < y0) y0 = q[1]; if (q[1] > y1) y1 = q[1]; }
+      const key = Math.floor((x0 + x1) / 2 / BASE_CELL) + "," + Math.floor((y0 + y1) / 2 / BASE_CELL);
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push("M" + l.pts.map(q => q[0] + " " + q[1]).join("L"));
+    }
+    for (const parts of cells.values()) {
+      const p = document.createElementNS(NS, "path");
+      p.setAttribute("d", parts.join(""));
+      p.setAttribute("class", "base-" + k);
+      G.base.appendChild(p);
+    }
+  }
+  // 答え合わせのあとに出す通り名（交差点版と同じ）
+  const nameGrid = new Grid(300), minorGrid = new Grid(300);
+  const CROSS_NAMES = new Set(window.TOKYO_ITEMS.flatMap(it => it.cross || []));
+  const plainName = n => n.startsWith("首都高") || CROSS_NAMES.has(n) || !/(都道|県道|区道|号線|線$|^国道\d|地下道|\d+-\d+)/.test(n);
+  for (const k of ["major", "motorway"]) for (const l of BASE_LINES[k] || []) {
+    if (l.n < 0 || !plainName(BASE.names[l.n])) continue;
+    for (let i = 0; i < l.pts.length; i++) nameGrid.add(l.pts[i][0], l.pts[i][1], { n: l.n, l, i });
+  }
+  for (const l of BASE_LINES.minor || []) {
+    const n = BASE.names[l.n];
+    if (l.n < 0 || !plainName(n) || /(橋|踏切|トンネル|ガード)$/.test(n) || !/[^\x00-\x7f]/.test(n)) continue;
+    for (let i = 0; i < l.pts.length; i++) minorGrid.add(l.pts[i][0], l.pts[i][1], { n: l.n, l, i });
+  }
+  const ROAD_NAME_M = 14, MINOR_NAME_M = 8, MINOR_FULL_M = 4.5;
+
+  // ---------- 地点 ----------
+  // 交差点の名前は、解説の窓の中だけ「〜交差点」と書く（橋の名前などと区別するため）。ほかの場面ではデータの名前のまま
+  const withX = n => !n ? n : /交差点$/.test(n) ? n : n + "交差点";
+  const ITEMS = window.TOKYO_ITEMS.map(it => ({ ...it, baseName: it.name, xy: P(it.lon, it.lat) }));
+  // IC・JCT の種別（出入口・出口・入口・JCT・IC）と路線の短い名前
+  const icType = it => it.icType === "jct" ? "ジャンクション" : it.icType === "ic" ? "インターチェンジ" : it.rampType || "出入口";
+  const shortRoute = r => r.replace(/^首都高速/, "").replace(/^(\d+号)/, "$1");
+  const icRoutes = it => (it.routes || []).map(shortRoute).join("・");
+  const xl = it => it.kind === "x" ? withX(it.name) : it.kind === "exit" ? `${it.station}駅 ${it.name}` : it.name; // 解説用の名前
+  // 駅の名前のうしろに付ける語。都電の停留場は「停留場」を付けず名前だけ。
+  // ただし同じ名前の駅がほかにあるとき（早稲田など）は、どちらか分かるように路線名を添える
+  const SAME_NAME_ST = new Set(ITEMS.filter(x => x.kind === "station" && x.stopLabel !== "停留場").map(x => x.name));
+  const stLabel = it => it.kind !== "station" ? "" : it.stopLabel === "停留場" ? (SAME_NAME_ST.has(it.name) && it.lines && it.lines.length ? `（${it.lines[0]}）` : "") : (it.stopLabel || "駅");
+  // 道路番号（例：国道246号、都道306号・305号）。答えの前には出さない（ヒントになるため）
+  const refText = it => {
+    if (!it.refs || !it.refs.length) return "";
+    const by = {};
+    for (const r of it.refs) (by[r.kind] = by[r.kind] || []).push(r.no);
+    return Object.entries(by).map(([k, ns]) => k + ns.join("号・") + "号").join("・");
+  };
+  const withRef = it => it.kind === "road" && refText(it) ? `${it.name}（${refText(it)}）` : it.name;
+  // 交わる路線名に番号を添える（例：本郷赤羽線（都道455号））
+  const crossName = (it, c) => it.crossRefs && it.crossRefs[c] ? `${c}（${it.crossRefs[c].kind}${it.crossRefs[c].no}号）` : c;
+  const IBY = Object.fromEntries(ITEMS.map(i => [i.id, i]));
+  // 出口の種類（2026-12-08）：固有名（烏森口など）＝名前と位置、方角（東口など）＝位置だけ、記号（A3 など）＝名前だけ
+  const EXIT_DIR = /^(東|西|南|北|中央|東南|西南|南東|南西|北東|北西|新南|中央東|中央西|東中央|西中央|中央南|中央北)+(口|改札|出口)$/;
+  const exitType = it => it.exitType || (/^[A-Za-z]{1,2}\d|^\d+番?(出口|出入口)?$/.test(it.name) ? "code" : EXIT_DIR.test(it.name) ? "dir" : "name");
+  const onlyPlace = it => it.kind === "exit" && exitType(it) === "dir";
+  const onlyName = it => it.kind === "exit" && exitType(it) === "code";
+  // 出口の駅（stationId があればそれ、なければ同じ名前のいちばん近い駅）
+  const STATION_ITEMS = ITEMS.filter(i => i.kind === "station");
+  const stationOfExit = new Map();
+  for (const e of ITEMS.filter(i => i.kind === "exit")) {
+    const so = (e.stationId && IBY[e.stationId]) || STATION_ITEMS.filter(o => o.name === e.station).sort((a, b) => Math.hypot(a.xy[0] - e.xy[0], a.xy[1] - e.xy[1]) - Math.hypot(b.xy[0] - e.xy[0], b.xy[1] - e.xy[1]))[0];
+    if (so) stationOfExit.set(e, so);
+  }
+  const exitsOf = st => ITEMS.filter(e => e.kind === "exit" && stationOfExit.get(e) === st);
+  const placeable = it => it.kind !== "road";
+  // 優先度（2026-12-08）：主要／やりこみ。やりこみは通常の出題に混ぜず、制覇・称号の分母にも入れない（記録に別に数える）
+  //   駅：1路線の駅も含めて全部主要（開発者の判断。条件を変えるときは stMain だけ直す）
+  //   出口：固有名＝主要、方角＝主要駅なら主要、記号・番号＝やりこみ。交差点・施設・通り・IC は主要
+  const stMain = st => !!st;
+  const isDeep = it => it.kind === "exit" && (exitType(it) === "code" || (exitType(it) === "dir" && !stMain(stationOfExit.get(it)))) || (it.kind === "station" && !stMain(it));
+  const deepOn = () => !!(S && S.prac && S.prac.deep); // 練習タブの「やりこみを含める」
+  const usable = it => !isDeep(it) || deepOn();
+  const ST_BY = Object.fromEntries(STATIONS.map(s => [s.id, s]));
+  const roadGrid = new Grid(400); // 通りの線の点（近さの計算用）
+  for (const it of ITEMS) {
+    if (it.kind === "station") { it.sid = it.id.slice(2); it.info = (window.STATION_INFO || {})[it.sid] || null; }
+    if (it.kind === "x") { it.roadNames = it.roads.map(id => RBY[id] ? RBY[id].name : id); it.xid = it.id.slice(2); }
+    if (it.kind === "road") {
+      it.polys = it.lines.map(i => BASE_LINES.major[i].pts).concat((it.linesMinor || []).map(i => BASE_LINES.minor[i].pts), it.gaps || []);
+      it.pts = it.polys.flat();
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const [x, y] of it.pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+      it.bbox = [[x0, y0], [x1, y1]];
+      it.d = it.polys.map(pts => "M" + pts.map(p => p[0] + " " + p[1]).join("L")).join("");
+      for (const [x, y] of it.pts) roadGrid.add(x, y, { it, x, y });
+      // 起点と終点（出典で確かめたもの）。地図の印は、交差点の信号の位置が分かった端だけ
+      it.endPts = [["起点", it.kiten], ["終点", it.shuten]].filter(([, e]) => e).map(([role, e]) => ({ ...e, role,
+        xy: e.signal ? P(e.signal.lon, e.signal.lat) : null, near: !e.signal && e.toward ? P(e.toward.lon, e.toward.lat) : null }));
+      it.outside = it.endPts.some(e => e.outside);
+    }
+  }
+  const XS = ITEMS.filter(i => i.kind === "x");
+  const EXITS = ITEMS.filter(i => i.kind === "exit"), FACS = ITEMS.filter(i => i.kind === "facility");
+  const ICS = ITEMS.filter(i => i.kind === "ic");
+  // 交差点：道路ごとの並び（解説の「道路沿いの並び」とダミーに使う）
+  const ORDER = {};
+  for (const r of ROADS) {
+    ORDER[r.id] = XS.filter(x => x.roads.includes(r.id)).map(x => {
+      let best = null, bd = Infinity;
+      for (const a of r.axis) { const d = Math.hypot(a.x - x.xy[0], a.y - x.xy[1]); if (d < bd) { bd = d; best = a; } }
+      return { x, s: best.s };
+    }).sort((a, b) => a.s - b.s).map(o => o.x);
+  }
+  // 地点のいちばん近い駅（説明用）
+  for (const it of ITEMS) {
+    if (!placeable(it)) continue;
+    let bd = Infinity, bs = null;
+    for (const s of STATIONS) { if ("s:" + s.id === it.id) continue; const d = Math.hypot(s.xy[0] - it.xy[0], s.xy[1] - it.xy[1]); if (d < bd) { bd = d; bs = s; } }
+    it.st = bs; it.stD = bd;
+  }
+  // 通りどうしの近さ（ダミーと「交わる通り」に使う）
+  const roadNear = new Map(); // it → Map(other → 最短距離)
+  for (const it of ITEMS) if (it.kind === "road") {
+    const m = new Map();
+    for (let i = 0; i < it.pts.length; i += 2) {
+      const [x, y] = it.pts[i];
+      roadGrid.near(x, y, 1500, v => {
+        if (v.it === it) return;
+        const d = Math.hypot(v.x - x, v.y - y);
+        if (d <= 1500 && d < (m.get(v.it) ?? Infinity)) m.set(v.it, d);
+      });
+    }
+    roadNear.set(it, m);
+  }
+  function distTo(it, x, y) {
+    if (placeable(it)) return Math.hypot(it.xy[0] - x, it.xy[1] - y);
+    let bd = Infinity;
+    for (let i = 0; i < it.pts.length; i++) { const d = Math.hypot(it.pts[i][0] - x, it.pts[i][1] - y); if (d < bd) bd = d; }
+    return bd;
+  }
+
+  // ---------- 地点の区 ----------
+  const UC = C.units;
+  const WARD = new Map(), ROAD_WARDS = new Map();
+  for (const it of ITEMS) {
+    if (it.kind === "exit") { const so = ITEMS.find(o => o.kind === "station" && o.name === it.station); WARD.set(it, so ? window.Explain.wardOf(so.lon, so.lat) : window.Explain.wardOf(it.lon, it.lat)); continue; }
+    if (placeable(it)) { WARD.set(it, window.Explain.wardOf(it.lon, it.lat)); continue; }
+    const c = new Map();
+    for (let i = 0; i < it.pts.length; i += 2) { const w = window.Explain.wardOf(...unP(it.pts[i])); if (w) c.set(w, (c.get(w) || 0) + 1); }
+    ROAD_WARDS.set(it, c);
+  }
+  const AREA_NAMES = window.TOKYO_AREAS.map(a => a.name);
+  const TAB_OF = w => /市$/.test(w) ? "musako" : "ku";
+  const chunk = (arr, n) => { if (arr.length <= n) return [arr]; const k = Math.ceil(arr.length / n), size = Math.ceil(arr.length / k), out = []; for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size)); return out; };
+  const passes = (it, w) => (ROAD_WARDS.get(it).get(w) || 0) >= UC.minRoadPts;
+  // 地点が区に入るか（通りは、その区の中を一定以上通るもの）
+  const inWard = (it, w) => placeable(it) ? WARD.get(it) === w : passes(it, w);
+
+  // ---------- 街（駅まわり） ----------
+  // 置ける地点（駅・交差点・建物・出口）を、いちばん近い主要駅（東京駅は最終称号と重なるので除く）で機械的に分ける。
+  //   townR より遠い地点は入れない。townMin（10）地点に満たない街は使わない（称号も絞り込みも）
+  const TOWNS = [];
+  for (const sid of MAJOR) {
+    const s0 = ST_BY[sid]; if (!s0 || sid === "tokyo") continue;
+    const xs = ITEMS.filter(x => placeable(x) && x.kind !== "ic" && !isDeep(x) && x.id !== "s:" + sid).filter(x => {
+      let best = null, bd = Infinity;
+      for (const m of MAJOR) { const sm = ST_BY[m]; if (!sm) continue; const d = Math.hypot(sm.xy[0] - x.xy[0], sm.xy[1] - x.xy[1]); if (d < bd) { bd = d; best = m; } }
+      return best === sid && bd <= C.titles.townR;
+    });
+    if (xs.length >= C.titles.townMin) TOWNS.push({ sid, name: s0.name, items: xs, center: s0 });
+  }
+  const TOWN_BY = Object.fromEntries(TOWNS.map(t => [t.sid, t]));
+  // 街に入るか：置ける地点は上の分け方。通りは、主要駅から townRoadR 以内を通るもの。中心の駅も入れる
+  const inTown = (it, t) => it.id === "s:" + t.sid || (placeable(it) ? t.items.includes(it) : distTo(it, t.center.xy[0], t.center.xy[1]) <= C.titles.townRoadR);
+
+  // ---------- 分野と単元 ----------
+  // 2026-12-08 の組み替え：単元＝分野 × 対象物。地理（区・駅まわり）は絞り込み。
+  // 記憶の段階は地点（S.it[地点ID]）にだけあり、単元は地点の集まりの「見え方」にすぎない（進み具合はその場で数える）。
+  // 同じ地点が複数の単元に入っていても、段階は1つ。区の制覇・街の称号も地点から数える（単元とは切り離す）
+  const FIELDS = [
+    { id: "all", label: "すべて", filters: ["all", "ward", "town"], has: () => true },
+    { id: "road", label: "道路名", filters: ["all", "ward", "town"], has: it => it.kind === "road" },
+    // 交差点：単独では出さない。道路か区で絞る。データは交差点版の5本だけ
+    { id: "x", label: "交差点", filters: ["road", "ward"], has: it => it.kind === "x", note: "データ整備中・5本のみ" },
+    // IC・JCT：全域は路線ごと、区で絞ると1単元。称号（区の制覇・街）には数えない
+    { id: "ic", label: "IC・JCT", filters: ["all", "ward"], has: it => it.kind === "ic" },
+    // 駅（2026-12-08 に「駅・出口」と「地下鉄」を統合）：路線で絞り、駅1つ＝1単元（駅の位置・乗り入れ路線・出口をまとめて）
+    { id: "station", label: "駅", filters: ["line", "ward"], has: it => it.kind === "station" || it.kind === "exit" },
+    { id: "facility", label: "施設", filters: ["all", "ward", "town"], has: it => it.kind === "facility" },
+  ];
+  const FIELD_BY = Object.fromEntries(FIELDS.map(f => [f.id, f]));
+  const FILTER_LABEL = { all: "全域", ward: "区", town: "駅まわり", road: "道路", line: "路線" };
+  // 路線の並び：乗り入れ路線の多い駅を通る路線・都心の路線から（各駅の乗り入れ路線の数の合計 ÷（1 ＋ 東京駅からの平均距離 km ÷ 5））
+  const LINE_ST = {};
+  for (const st of STATION_ITEMS) for (const l of st.lines || []) (LINE_ST[l] = LINE_ST[l] || []).push(st);
+  const TOKYO_XY = (IBY["s:tokyo"] || STATION_ITEMS[0]).xy;
+  const dTokyo = it => Math.hypot(it.xy[0] - TOKYO_XY[0], it.xy[1] - TOKYO_XY[1]);
+  const LINE_ORDER = Object.keys(LINE_ST).map(l => { const ss = LINE_ST[l]; return { l, k: ss.reduce((a, s) => a + s.lines.length, 0) / (1 + ss.reduce((a, s) => a + dTokyo(s), 0) / ss.length / 5000) }; }).sort((a, b) => b.k - a.k).map(o => o.l);
+  // 路線の中の駅の並び：乗り入れ路線の多い駅から、同じなら東京駅に近い順
+  const lineStations = l => (LINE_ST[l] || []).slice().sort((a, b) => b.lines.length - a.lines.length || dTokyo(a) - dTokyo(b));
+  // 絞り込みの値ごとの地点
+  function filterItems(ft, fv) {
+    if (ft === "all") return ITEMS;
+    if (ft === "ward") return ITEMS.filter(it => inWard(it, fv));
+    if (ft === "town") { const t = TOWN_BY[fv]; return t ? ITEMS.filter(it => inTown(it, t)) : []; }
+    if (ft === "road") return ORDER[fv] || [];
+    if (ft === "line") { const ss = new Set(LINE_ST[fv] || []); return ITEMS.filter(it => ss.has(it) || (it.kind === "exit" && ss.has(stationOfExit.get(it)))); }
+    return [];
+  }
+  const fvLabel = (ft, fv) => ft === "line" ? fv : ft === "all" ? "全域" : ft === "town" ? `${(TOWN_BY[fv] || {}).name || fv}駅まわり` : ft === "road" ? ((RBY[fv] || {}).name || fv) : fv;
+  // 交差点の区間：道路に沿った並びを、多くても maxItems ずつに分け、両端の交差点の名前で呼ぶ
+  function xSections(r, xs) {
+    if (!xs.length) return [];
+    return chunk(xs, UC.maxItems).map(part => ({ key: part[0].id, title: `${r.name} ${part[0].name}〜${part[part.length - 1].name}`, items: part }));
+  }
+  const unitCache = new Map();
+  // 道路名の単元：道路1本＝1単元（対象物）。どの絞り込みから開いても同じ単元（ID は road|obj:地点ID|main）
+  const roadUnitCache = new Map();
+  function roadUnit(it) {
+    if (!roadUnitCache.has(it.id)) roadUnitCache.set(it.id, { id: `road|obj:${it.id}|main`, field: "road", ft: "obj", fv: it.id, title: it.name, full: it.name, items: [it] });
+    return roadUnitCache.get(it.id);
+  }
+  // 分野 × 絞り込みの単元の一覧
+  function unitsFor(field, ft, fv) {
+    const ck = `${field}|${ft}:${fv}`;
+    if (unitCache.has(ck)) return unitCache.get(ck);
+    const F = FIELD_BY[field], out = [];
+    const add = (key, title, items) => { if (items.length) out.push({ id: `${ck}|${key}`, field, ft, fv, title, full: ft === "road" || title === fv ? title : `${title}（${fvLabel(ft, fv)}）`, items }); };
+    if (field === "road" && ft === "obj") { const it = IBY[fv]; if (it) out.push(roadUnit(it)); }
+    else if (F && !F.prep) {
+      const pool = filterItems(ft, fv).filter(F.has).filter(it => field === "station" || !isDeep(it));
+      if (field === "road") {
+        // 長い順（区で絞ったときは、その区の中を通る長さの順）
+        const k = it => ft === "ward" ? (ROAD_WARDS.get(it).get(fv) || 0) : (it.len || it.pts.length);
+        out.push(...pool.slice().sort((a, b) => k(b) - k(a)).map(roadUnit));
+      } else if (field === "x") {
+        if (ft === "road") { const r = RBY[fv]; if (r) for (const s of xSections(r, pool)) add(s.key, s.title, s.items); }
+        else for (const r of ROADS) { const xs = (ORDER[r.id] || []).filter(x => pool.includes(x)); for (const s of xSections(r, xs)) add(r.id + ":" + s.key, s.title, s.items); }
+      } else if (field === "station") {
+        // 駅1つ＝1単元（駅と、その駅の出口）。路線の中の並びは lineStations
+        // 路線で絞ったとき（2026-12-08 開発者の希望）：路線1本＝1単元（中身は駅だけ。出口は区の駅ごとの単元で）と、その路線の駅名ドリル
+        if (ft === "line") {
+          const sts = lineStations(fv).filter(st => !isDeep(st));
+          add("all", fv, sts);
+          if (sts.length) out.push({ id: `${ck}|drill`, field, ft, fv, title: "駅名ドリル", full: `駅名ドリル（${fv}）`, items: lineStations(fv), drill: true });
+          unitCache.set(ck, out);
+          return out;
+        }
+        // 区で絞ったときは、先頭に「駅名ドリル」（駅名の4択だけを20問。単元の items は区の駅）
+        const sts = pool.filter(it => it.kind === "station").sort((a, b) => b.lines.length - a.lines.length || dTokyo(a) - dTokyo(b));
+        if (ft === "ward" && sts.length) out.push({ id: `${ck}|drill`, field, ft, fv, title: "駅名ドリル", full: `駅名ドリル（${fv}）`, items: sts, drill: true });
+        const stName = st => st.name + (st.stopLabel === "停留場" ? "停留場" : "駅");
+        for (const st of sts) add("st:" + st.id, stName(st), [st, ...exitsOf(st).filter(e => !isDeep(e))]);
+        // やりこみ：主要駅の記号・番号出口を先頭に、そのあとやりこみ駅（いまは無い）。練習タブで「やりこみを含める」のときだけ見せる
+        const deepU = [];
+        for (const st of sts) { const ex = exitsOf(st).filter(isDeep); if (ex.length && stMain(st)) deepU.push({ key: "dx:" + st.id, title: stName(st) + "の番号出口", items: ex }); }
+        for (const st of sts) if (!stMain(st)) deepU.push({ key: "ds:" + st.id, title: stName(st), items: [st, ...exitsOf(st)] });
+        for (const d of deepU) { add(d.key, d.title, d.items); out[out.length - 1].deep = true; }
+      } else if (field === "ic" && ft === "all") {
+        const rs = [...new Set(pool.flatMap(it => it.routes || []))].sort((a, b) => pool.filter(it => it.routes.includes(b)).length - pool.filter(it => it.routes.includes(a)).length);
+        for (const r of rs) add("r:" + r, shortRoute(r), pool.filter(it => it.routes.includes(r)));
+      } else add("main", F.label, pool);
+    }
+    unitCache.set(ck, out);
+    return out;
+  }
+  // 単元のIDから単元を引く（前回の単元・直近の単元の記録から）
+  function unitById(id) {
+    if (!id) return null;
+    const m = String(id).match(/^([^|]+)\|([^:|]+):([^|]*)\|/);
+    if (!m) return null;
+    const us = unitsFor(m[1], m[2], m[3]);
+    // 前の版の「路線の中の駅1つ」の単元（station|line:〇〇線|st:…）は、その路線の単元に読み替える
+    return us.find(u => u.id === id) || (m[1] === "station" && m[2] === "line" ? us.find(u => !u.drill) || null : null);
+  }
+  const mainUnits = us => us.filter(u => !u.drill && (!u.deep || deepOn()));
+  const unitStat = u => { const mem = u.items.filter(isMemorized).length; return { mem, n: u.items.length, done: mem === u.items.length }; };
+  const unitDone = u => u.items.every(isMemorized);
+  // 区の制覇は派生の値：その区に入る地点（すべての分野）が全部「覚えた」
+  const wardItemsCache = new Map();
+  const wardItems = w => { if (!wardItemsCache.has(w)) wardItemsCache.set(w, ITEMS.filter(it => it.kind !== "ic" && !isDeep(it) && inWard(it, w))); return wardItemsCache.get(w); };
+  const wardDone = w => wardItems(w).length > 0 && wardItems(w).every(isMemorized);
+  // はじめて開いたときのおすすめ（分野 × 区）
+  const RECOMMEND = { field: "station", ft: "line", fv: "JR山手線" };
+  const recommendUnit = () => mainUnits(unitsFor(RECOMMEND.field, RECOMMEND.ft, RECOMMEND.fv))[0] || null;
+
+  // ---------- 称号 ----------
+  // IDは地点のデータから独立させる（あとで思い出の投稿とつなぐため）。成立の条件はどれも「範囲の地点が全部、段階4に届いた」
+  // 地点が1つもない区は「準備中」（称号の一覧の頭に1回だけ注記）
+  const KU = AREA_NAMES.filter(w => TAB_OF(w) === "ku"), MUSAKO = AREA_NAMES.filter(w => TAB_OF(w) === "musako");
+  const wardPrep = w => !wardItems(w).length;
+  const doneKu = () => KU.filter(wardDone).length;
+  // 称号の今の値（覚えた地点の数 / 範囲の地点の数）
+  const memCount = its => [its.filter(isMemorized).length, its.length];
+  const wardsItems = ws => [...new Set(ws.flatMap(wardItems))];
+  const TITLE_DEFS = [
+    ...[...KU, ...MUSAKO].map(w => ({ id: "ward:" + w, name: `${w}制覇`, group: "区の制覇", desc: `${w}の全地点を覚えた`, wards: [w], test: () => wardDone(w), cur: () => memCount(wardItems(w)) })),
+    ...TOWNS.map(t => ({ id: "town:" + t.sid, name: `${t.name}人`, group: "街", desc: `${t.name}駅のまわりの地点 ${t.items.length}か所（駅・交差点・建物など）をすべて覚えた`, wards: [...new Set(t.items.map(x => WARD.get(x)))], test: () => t.items.every(isMemorized), cur: () => memCount(t.items) })),
+    ...C.titles.tiers.map(n => ({ id: "tier:" + n, name: n >= KU.length ? "二十三区制覇" : `${n}区を制覇`, group: "区の数", desc: `23区のうち ${n} の区の全地点を覚えた`, wards: KU, test: () => doneKu() >= n, cur: () => [doneKu(), n] })),
+    { id: "set:toshin", name: "都心通", group: "まとまり", desc: "千代田区・中央区・港区の全地点を覚えた", wards: ["千代田区", "中央区", "港区"], test: () => ["千代田区", "中央区", "港区"].every(wardDone), cur: () => memCount(wardsItems(["千代田区", "中央区", "港区"])) },
+    { id: "set:fukutoshin", name: "副都心通", group: "まとまり", desc: "新宿区・渋谷区・豊島区の全地点を覚えた", wards: ["新宿区", "渋谷区", "豊島区"], test: () => ["新宿区", "渋谷区", "豊島区"].every(wardDone), cur: () => memCount(wardsItems(["新宿区", "渋谷区", "豊島区"])) },
+    { id: "set:musako", name: "武三制覇", group: "まとまり", desc: "武蔵野市・三鷹市の全地点を覚えた", wards: MUSAKO, test: () => MUSAKO.length > 0 && MUSAKO.every(wardDone), cur: () => memCount(wardsItems(MUSAKO)) },
+    { id: "final:tokyojin", name: "東京人", group: "最終", desc: "23区と武蔵野市・三鷹市の全地点を覚えた", wards: [...KU, ...MUSAKO], test: () => [...KU, ...MUSAKO].every(wardDone), cur: () => memCount(wardsItems([...KU, ...MUSAKO])) },
+  ];
+  const TITLE_BY = Object.fromEntries(TITLE_DEFS.map(t => [t.id, t]));
+  const titlePrep = t => t.wards.some(wardPrep); // 準備中の区（地点がまだない区）を含む称号
+  function checkTitles() {
+    const got = [];
+    for (const t of TITLE_DEFS) if (!S.titles[t.id] && t.test()) { S.titles[t.id] = Date.now(); got.push(t); if (!S.profile.title) S.profile.title = t.id; }
+    got.forEach((t, i) => toast(`称号を得た！　<b>${esc(t.name)}</b>`, "big", 900 + i * 900));
+  }
+
+  // ---------- 保存される状態 ----------
+  function freshSt() { return { stage: null, presentQ: null, lastQ: null, ok1: 0, streak: 0, nIn: 0, okIn: 0, close: 0, hintOk: 0, known: false, place: { n: 0, r: null, best: null, last: null } }; }
+  function freshState() { return { v: 1, it: {}, qn: 0, answers: 0, reviewQ: [], yomiAdd: {}, settings: { startAt4: false }, tests: [], days: {}, titles: {}, profile: {} }; }
+  const fixNew = S => { S.days = S.days || {}; S.titles = S.titles || {}; S.profile = S.profile || {}; S.recent = S.recent || []; S.unitOpen = S.unitOpen || {}; return S; };
+  function load() {
+    try { const o = JSON.parse(localStorage.getItem(STORE_KEY) || "null"); return o && o.v === 1 ? o : null; } catch (e) { return null; }
+  }
+  function save() { checkTitles(); try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); } catch (e) { /* 保存できなくても遊べる */ } }
+  // 前の版（駅版・交差点版）の記録を、はじめて開いたときに1回だけ引き継ぐ
+  function migrate(S) {
+    let n = 0;
+    try {
+      const p3 = JSON.parse(localStorage.getItem("tokyojin.p3.v1") || "null");
+      if (p3 && p3.x) for (const [id, o] of Object.entries(p3.x)) {
+        const it = IBY["x:" + id]; if (!it || !o.seen) continue;
+        const st = S.it[it.id] = freshSt();
+        st.stage = o.sharp || o.known ? 4 : o.nameOK ? 3 : 1;
+        if (o.sharp || o.known) { st.known = true; st.srs = { lvl: 0, due: Date.now() + 864e5 }; }
+        st.presentQ = -10; st.lastQ = -10;
+        if (o.n) st.place = { n: o.n, r: o.r, best: o.best, last: o.last };
+        n++;
+      }
+      const p0 = JSON.parse(localStorage.getItem("tokyojin.p0.v1") || "null");
+      if (p0 && p0.st) for (const [id, o] of Object.entries(p0.st)) {
+        const it = IBY["s:" + id]; if (!it || !o.n) continue;
+        const st = S.it[it.id] || (S.it[it.id] = freshSt());
+        if (st.stage == null) { st.stage = 1; st.presentQ = -10; st.lastQ = -10; }
+        st.place = { n: o.n, r: o.r, best: o.best ?? o.r, last: o.last ?? null };
+        n++;
+      }
+    } catch (e) { /* 読めなければ引き継がない */ }
+    S.migrated = n;
+    return S;
+  }
+  let S = load() || (PHONE_TEST ? freshState() : migrate(freshState())); // 確認用の記録には、前の版の記録を引き継がない
+  // 2026-12-08：駅名ドリルで上がっただけの駅の段階を、紹介の前に戻す（ドリルは段階を上げないことにした）。
+  //   通常の出題の跡（4択・路線の正解 ok1、入力 nIn、置く place.n、知ってる、正解の日）が1つもない段階1〜3の駅。段階2は通常の出題ではならない
+  if (!S.fixDrill1) {
+    for (const it of window.TOKYO_ITEMS) if (it.kind === "station") { const st = S.it[it.id]; if (st && st.stage >= 1 && st.stage <= 3 && !st.ok1 && !st.nIn && !(st.place && st.place.n) && !st.claimed && !(st.okDays || []).length) delete S.it[it.id]; }
+    S.fixDrill1 = 1;
+  }
+  const stOf = it => S.it[it.id] || (S.it[it.id] = freshSt());
+  const peek = it => S.it[it.id];
+  const isSeen = it => { const s = peek(it); return !!(s && s.stage != null); };
+  const isMemorized = it => { const s = peek(it); return !!(s && s.stage >= 4 && (s.okIn > 0 || s.known)); };
+  // 読み：利用者が登録した読み ＞ 出典で確かめた読み
+  // 読みは複数持てる：出典で確かめた正式な読み（yomi）＋通称・旧称（yomiAlt）＋利用者が追加した読み（S.yomiAdd）。どれで答えても正解
+  //   前の形（S.yomi：地点ごとに1つの上書き）は、追加した読みとして引き継ぐ
+  function fixYomi(S) {
+    if (!S.yomiAdd) S.yomiAdd = {};
+    if (S.yomi) { for (const [id, v] of Object.entries(S.yomi)) if (v) S.yomiAdd[id] = [...new Set([...(S.yomiAdd[id] || []), v])]; delete S.yomi; }
+    return S;
+  }
+  fixYomi(S); fixNew(S);
+  // 「新しい〇〇」は最初の1回だけ：前の仕組みで段階0に戻っていた地点は段階1にする
+  for (const st of Object.values(S.it)) if (st.stage === 0 && st.presentQ != null) st.stage = 1;
+  function readingsOf(it) {
+    const out = [];
+    if (it.yomi) out.push({ kana: it.yomi.kana, kind: "正式", src: it.yomi.src });
+    for (const a of it.yomiAlt || []) out.push({ kana: a.kana, kind: a.kind || "通称", src: a.src });
+    for (const k of S.yomiAdd[it.id] || []) if (!out.some(o => o.kana === k)) out.push({ kana: k, kind: "あなたの登録", user: true });
+    return out;
+  }
+  const PLAIN_KIND = new Set(["正式", "組み立て", "町名の読み"]); // 種類を表示しない読み
+  const yomiOf = it => readingsOf(it)[0] || null; // 読み上げ・表示に使う代表の読み（正式があれば正式）
+  const keyCache = new Map();
+  const keysOf = it => { const ys = readingsOf(it).map(r => r.kana), k = it.id + "|" + ys.join(","); if (!keyCache.has(k)) keyCache.set(k, TN.keysOf(it, ys)); return keyCache.get(k); };
+  const allKeys = () => ITEMS.map(item => ({ item, keys: keysOf(item) }));
+
+  // ---------- 画面の状態 ----------
+  let mode = "title";   // title | play | test | testsetup | testresult | data | sources | settings
+  let q = null;         // 今の問題
+  let pin = null;
+  let lastId = null;
+  let test = null;      // テストの進行
+  const fresh = new Set();
+
+  // ---------- 表示範囲 ----------
+  const view = { cx: 0, cy: 0, mpp: 60 };
+  let W = 0, H = 0, fitMpp = 60, camTween = null;
+  const PAD_TOP = 150, PAD_BOT = 240;
+  function fitAll() {
+    const mpp = Math.max((bounds.x1 - bounds.x0) / Math.max(120, W - 24), (bounds.y1 - bounds.y0) / Math.max(120, H - PAD_TOP - PAD_BOT));
+    fitMpp = mpp;
+    return { cx: (bounds.x0 + bounds.x1) / 2, cy: (bounds.y0 + bounds.y1) / 2 - ((PAD_TOP - PAD_BOT) / 2) * mpp, mpp };
+  }
+  function frameOf(pts, minSpan) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    const bw = Math.max(minSpan, (x1 - x0) * 1.3), bh = Math.max(minSpan, (y1 - y0) * 1.3);
+    const mpp = Math.max(bw / Math.max(120, W - 32), bh / Math.max(120, H - PAD_TOP - PAD_BOT));
+    return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 - ((PAD_TOP - PAD_BOT) / 2) * mpp, mpp };
+  }
+  const framePts = it => placeable(it) ? [it.xy] : it.bbox;
+  function clampView() {
+    view.mpp = Math.min(fitMpp * 1.8, Math.max(C.view.minMpp || 1.5, view.mpp)); // いちばん寄ったとき（1px あたりの m）
+    view.cx = Math.min(bounds.x1, Math.max(bounds.x0, view.cx));
+    view.cy = Math.min(bounds.y1, Math.max(bounds.y0, view.cy));
+  }
+  let rafPending = false;
+  const appEl = $("app") || svg.parentNode;
+  // 実際に描いている範囲（viewBox）。指で動かしている間は view と違い、差は transform で見せる
+  const drawn = { cx: 0, cy: 0, mpp: 1 };
+  let shifted = false, commitT = 0;
+  // のりしろ：画面の上下左右に、それぞれ画面1枚ぶん（OVER 倍）余分に描いておく
+  const OVER = 1;
+  const padX = () => Math.round(W * OVER), padY = () => Math.round(H * OVER);
+  function sizeMap() {
+    const px = padX(), py = padY();
+    Object.assign(svg.style, { left: -px + "px", top: -py + "px", right: "auto", bottom: "auto", width: W + 2 * px + "px", height: H + 2 * py + "px" });
+  }
+  function setViewBox() {
+    const vw = (W + 2 * padX()) * view.mpp, vh = (H + 2 * padY()) * view.mpp;
+    svg.setAttribute("viewBox", `${view.cx - vw / 2} ${view.cy - vh / 2} ${vw} ${vh}`);
+    drawn.cx = view.cx; drawn.cy = view.cy; drawn.mpp = view.mpp;
+    if (shifted) { svg.style.transform = ""; shifted = false; }
+    layoutOv();
+  }
+  // 見た目のずれを本当の表示範囲に反映する（描き直しは縮尺が変わったときだけ）
+  function commitView() {
+    clearTimeout(commitT);
+    if (!shifted) return;
+    setViewBox();
+    if (view.mpp !== renderedM) requestRender();
+  }
+  function applyView() {
+    clampView();
+    clearTimeout(commitT);
+    setViewBox();
+    updateScale();
+    requestRender();
+  }
+  // 縮尺（90〜180pxになるきりのよい長さ）。地図は北が上
+  const scaleEl = $("scale");
+  const topEl = $("top");
+  const placeScale = () => { if (scaleEl && topEl) scaleEl.style.top = Math.round(topEl.getBoundingClientRect().bottom + 8) + "px"; };
+  if (window.ResizeObserver && topEl) new ResizeObserver(placeScale).observe(topEl);
+  function updateScale() {
+    if (!scaleEl) return;
+    const L = [10, 20, 30, 50, 100, 200, 250, 500, 1000, 2000, 3000, 5000, 10000, 20000].find(l => l / view.mpp >= 90) || 20000;
+    scaleEl.querySelector(".sb i").style.width = (L / view.mpp).toFixed(0) + "px";
+    scaleEl.querySelector(".sb span").textContent = fmt(L);
+    scaleEl.style.display = mode === "play" || mode === "test" ? "" : "none";
+  }
+  function requestRender() { if (!rafPending) { rafPending = true; requestAnimationFrame(() => { rafPending = false; render(); }); } }
+  // 指やホイールでの移動：表示範囲だけ変える（印や文字の大きさは縮尺に合わせて描くので、縮尺が変わったときだけ描き直す）
+  let renderedM = 0;
+  function moveView() {
+    clampView();
+    shiftView();
+    // のりしろを使い切りそう・大きく拡大したときだけ、その場でそろえる
+    if (needCommit()) commitView();
+    else if (!ptrs.size && drawn.mpp !== view.mpp) { clearTimeout(commitT); commitT = setTimeout(commitView, 200); } // ホイールでの拡大縮小
+  }
+  // 描いてある絵を transform でずらして、今の表示範囲に見せる（描き直しはしない）
+  let shiftK = 1, shiftX = 0, shiftY = 0;
+  function shiftView() {
+    shiftK = drawn.mpp / view.mpp;
+    shiftX = (drawn.cx - view.cx) / view.mpp; shiftY = (drawn.cy - view.cy) / view.mpp;
+    svg.style.transform = `translate(${shiftX}px, ${shiftY}px) scale(${shiftK})`;
+    shifted = true;
+    updateScale();
+    layoutOv();
+  }
+  function needCommit() {
+    // 画面の端が、描いてある範囲の端にどれだけ近いか（のりしろの残り）
+    const hw = (W / 2 + padX()) * shiftK, hh = (H / 2 + padY()) * shiftK;
+    return hw - Math.abs(shiftX) < W / 2 + W * 0.1 || hh - Math.abs(shiftY) < H / 2 + H * 0.1 || shiftK > 2.5;
+  }
+  function animateView(to, dur) {
+    camTween = { from: { ...view }, to, start: performance.now(), dur: dur || 600 };
+    const tw = camTween;
+    const step = () => {
+      if (camTween !== tw) return;
+      const p = Math.min(1, (performance.now() - camTween.start) / camTween.dur), e = ease(p);
+      const f = camTween.from, t = camTween.to;
+      view.cx = f.cx + (t.cx - f.cx) * e; view.cy = f.cy + (t.cy - f.cy) * e;
+      view.mpp = Math.exp(Math.log(f.mpp) + (Math.log(t.mpp) - Math.log(f.mpp)) * e);
+      if (p < 1) { clampView(); shiftView(); if (needCommit()) commitView(); requestAnimationFrame(step); }
+      else { camTween = null; applyView(); }
+    };
+    requestAnimationFrame(step);
+  }
+  const mapRect = () => appEl.getBoundingClientRect();
+  const screenToWorld = (sx, sy) => {
+    const rc = mapRect();
+    return [view.cx + (sx - rc.left - W / 2) * view.mpp, view.cy + (sy - rc.top - H / 2) * view.mpp];
+  };
+  const worldToScreen = (x, y) => {
+    const rc = mapRect();
+    return [(x - view.cx) / view.mpp + W / 2 + rc.left, (y - view.cy) / view.mpp + H / 2 + rc.top];
+  };
+  function zoomAt(sx, sy, f) {
+    const [wx, wy] = screenToWorld(sx, sy), rc = mapRect();
+    view.mpp *= f; clampView();
+    view.cx = wx - (sx - rc.left - W / 2) * view.mpp; view.cy = wy - (sy - rc.top - H / 2) * view.mpp;
+    moveView();
+  }
+  function onResize() {
+    const first = !W, oldH = H, oldW = W;
+    W = appEl.clientWidth || svg.clientWidth; H = appEl.clientHeight || svg.clientHeight;
+    // 高さだけ変わったとき（キーボードの出し入れ）は、地図の上の端をそのままにする（地図が跳ねない）
+    if (!first && W === oldW && H !== oldH) view.cy -= ((oldH - H) / 2) * view.mpp;
+    sizeMap();
+    if (first) Object.assign(view, fitAll()); else fitAll();
+    applyView();
+  }
+  window.addEventListener("resize", onResize);
+  // iPhone：キーボードが出ると画面全体が押し上げられ、上の設問と地図の目印が見えなくなる。
+  // そこで画面（#app）を「キーボードの上の見えている範囲」に合わせる（押し上げを打ち消す）。上の設問はそのまま、
+  // 入力欄はキーボードのすぐ上に来て低く詰まり（main.css の #app.kb）、地図と目印だけが、設問と入力欄のあいだの真ん中へ寄る。
+  // 見分け方：Safari ではキーボードが出ると window.innerHeight も縮むので使わない。見えている高さ（visualViewport）の最大と比べる
+  const vv = window.visualViewport;
+  // barShift：入力欄がこれから上がる量（キーボードが出きったあとの位置で考えるため）
+  function askTarget(barShift) {
+    if (!q || q.kind !== "input" || q.answered || !q.home) return null;
+    const h = q.home, fx = h.cx, fy = h.cy + ((PAD_TOP - PAD_BOT) / 2) * h.mpp;
+    const rc = appEl.getBoundingClientRect();
+    const t = topEl ? topEl.getBoundingClientRect().bottom - rc.top : 0;
+    const barEl = $("bar"), b = (barEl ? barEl.getBoundingClientRect().top - rc.top : H) - (barShift || 0);
+    const mid = b > t + 40 ? (t + b) / 2 : H / 2;
+    return { cx: fx, cy: fy - (mid - H / 2) * view.mpp };
+  }
+  // iPhone に押し上げさせない：入力欄に入った瞬間だけ、入力欄を画面のずっと上へ動かしておく。
+  // iPhone は「入力欄が見えるように」ページを動かそうとするが、上の端より上へは動かせないので、押し上げが起きない。
+  // 次のフレームで元に戻す（見た目には出ない）。押し上げとその打ち消しがぶつかって画面が跳ねるのを防ぐ
+  // こちらから入力欄に入ったとき（問題が出たとき）は、iPhone はキーボードを出さない。そのあと指でタップしても
+  // 「入力欄に入った瞬間」が来ないので、下の仕組みが働かず押し上げが起きていた（初回だけ大きくずれる）。
+  // そこで、すでに入っている入力欄を指で触ったら、いったん外す。タップでもう一度入るので、下の仕組みが働く
+  if (navigator.maxTouchPoints > 0) document.addEventListener("touchstart", e => {
+    const el = e.target;
+    if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA") && document.activeElement === el && !appEl.classList.contains("kb")) el.blur();
+  }, { capture: true, passive: true });
+  // 画面の入れ物（#app）は、はみ出しを隠しているだけで、ブラウザが入力欄を見せようとすると中身をスクロールさせてしまう
+  // （上の問題文が画面の上にはみ出していた）。中身は動かさない決まりなので、スクロールしたらすぐ戻す
+  appEl.addEventListener("scroll", () => { if (appEl.scrollTop || appEl.scrollLeft) { appEl.scrollTop = 0; appEl.scrollLeft = 0; } });
+  if (navigator.maxTouchPoints > 0) document.addEventListener("focusin", e => {
+    const el = e.target;
+    if (!el || (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA")) return;
+    el.style.transform = "translateY(-100000px)";
+    requestAnimationFrame(() => requestAnimationFrame(() => { el.style.transform = ""; }));
+  });
+  // キーボードと一緒に動かす：iPhone は「見えている高さ」をキーボードが動き出した瞬間に最終の値にするが、
+  // キーボード自体は約0.3秒かけて、初めが速く終わりがゆっくりの動き（イーズアウト）で上がってくる。
+  // そこで入力欄（#bar）を transform で同じ時間・同じ動き方で上げ、地図と目印も同じ進み方で寄せる。
+  // 動き終わってから #app の高さを本当に変える（地図の上の端は動かさないので、見た目は変わらない）
+  // KB_LEAD：知らせが届くのはキーボードが動き出して1コマほどあと（実機の画面録画で測った）なので、その分先から始める
+  const KB_MS = 300, KB_LEAD = 17, kbEase = p => 1 - Math.pow(1 - p, 4);
+  if (vv) {
+    let vvMaxH = vv.height, kbOn = false, anim = null;
+    const barEl = $("bar");
+    const settle = () => { // 押し上げが起きていたら打ち消し、#app を見えている範囲に合わせる
+      if (!kbOn) return;
+      if (window.scrollY) window.scrollTo(0, 0);
+      const cur = parseFloat(appEl.style.top) || 0, off = appEl.getBoundingClientRect().top - vv.offsetTop;
+      const top = Math.round(cur - off) + "px", hh = Math.round(vv.height) + "px";
+      if (appEl.style.top !== top || appEl.style.height !== hh) { Object.assign(appEl.style, { top, height: hh, bottom: "auto" }); onResize(); }
+    };
+    const run = a => {
+      if (anim !== a) return; // 途中で次の動きに替わった
+      const p = Math.min(1, (performance.now() - a.t0) / KB_MS), e = kbEase(p);
+      barEl.style.transform = `translateY(${a.from + (a.to - a.from) * e}px)`;
+      if (a.v0 && !ptrs.size) { view.cx = a.v0.cx + (a.v1.cx - a.v0.cx) * e; view.cy = a.v0.cy + (a.v1.cy - a.v0.cy) * e; moveView(); }
+      if (p < 1) { requestAnimationFrame(() => run(a)); return; }
+      anim = null; barEl.style.transform = "";
+      settle(); commitView();
+    };
+    const onVV = () => {
+      vvMaxH = Math.max(vvMaxH, vv.height);
+      const kb = Math.abs(vv.scale - 1) < 0.01 && vvMaxH - vv.height > 80;
+      if (kb === kbOn) { if (kb && !anim) settle(); return; }
+      kbOn = kb;
+      camTween = null;
+      // 入力欄の今の位置（画面上）を覚えておき、並びを変えたあとの位置との差から動かし始める（跳ねない。動いている途中でも）
+      const before = barEl.getBoundingClientRect().top;
+      anim = null; barEl.style.transform = "";
+      let to;
+      if (kb) { // 出る：#app はまだ全体の高さのまま、入力欄を上げていく
+        appEl.classList.add("kb");
+        to = -(H - vv.height);
+      } else { // 引っ込む：#app を先に全体の高さに戻し、入力欄を下げていく
+        appEl.classList.remove("kb");
+        Object.assign(appEl.style, { top: "", height: "", bottom: "" });
+        onResize();
+        to = 0;
+      }
+      const from = before - barEl.getBoundingClientRect().top;
+      const tgt = askTarget(-to); // 動き終わったときの入力欄の位置で、目印の行き先を決める
+      anim = { t0: performance.now() - KB_LEAD, from, to, v0: tgt ? { cx: view.cx, cy: view.cy } : null, v1: tgt };
+      barEl.style.transform = `translateY(${from}px)`;
+      const a = anim; requestAnimationFrame(() => run(a));
+    };
+    vv.addEventListener("resize", onVV);
+    vv.addEventListener("scroll", onVV);
+    window.addEventListener("scroll", () => { if (kbOn && !anim) settle(); });
+  }
+
+  // ---------- 地図の操作（ピンのドラッグつき） ----------
+  const ptrs = new Map();
+  let gesture = null;
+  const placing = () => mode === "play" && q && (q.kind === "place" || q.kind === "addr") && !q.answered;
+  svg.addEventListener("pointerdown", e => {
+    camTween = null; clearTimeout(commitT);
+    svg.setPointerCapture(e.pointerId);
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (ptrs.size === 1) {
+      // 置く問題：ピンの近く（指で30px以内）を押したら、ピンをつかむ
+      if (placing() && pin) {
+        const [px, py] = worldToScreen(pin[0], pin[1]);
+        if (Math.hypot(px - e.clientX, py - e.clientY) < 30) { gesture = { type: "drag", ox: pin[0] - screenToWorld(e.clientX, e.clientY)[0], oy: pin[1] - screenToWorld(e.clientX, e.clientY)[1] }; return; }
+      }
+      gesture = { type: "tap", x0: e.clientX, y0: e.clientY, cx0: view.cx, cy0: view.cy };
+    } else if (ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()];
+      gesture = { type: "pinch", d0: Math.hypot(a.x - b.x, a.y - b.y), mpp0: view.mpp, w: screenToWorld((a.x + b.x) / 2, (a.y + b.y) / 2) };
+    }
+  });
+  svg.addEventListener("pointermove", e => {
+    if (!ptrs.has(e.pointerId)) return;
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (!gesture) return;
+    if (gesture.type === "drag") {
+      const [wx, wy] = screenToWorld(e.clientX, e.clientY);
+      pin = [wx + gesture.ox, wy + gesture.oy]; q.moved = true; requestRender(); return;
+    }
+    if (gesture.type === "tap" || gesture.type === "pan") {
+      const dx = e.clientX - gesture.x0, dy = e.clientY - gesture.y0;
+      if (gesture.type === "tap" && Math.hypot(dx, dy) > 5) { gesture.type = "pan"; if (e.pointerType === "mouse") svg.classList.add("dragging"); }
+      if (gesture.type === "pan") { view.cx = gesture.cx0 - dx * view.mpp; view.cy = gesture.cy0 - dy * view.mpp; moveView(); }
+    } else if (gesture.type === "pinch" && ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()];
+      const rc = mapRect(), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      view.mpp = gesture.mpp0 * gesture.d0 / Math.max(10, Math.hypot(a.x - b.x, a.y - b.y));
+      clampView();
+      view.cx = gesture.w[0] - (mx - rc.left - W / 2) * view.mpp;
+      view.cy = gesture.w[1] - (my - rc.top - H / 2) * view.mpp;
+      moveView();
+    }
+  });
+  function endPointer(e) {
+    if (!ptrs.has(e.pointerId)) return;
+    ptrs.delete(e.pointerId);
+    if (gesture && gesture.type === "drag" && ptrs.size === 0) updateUI();
+    if (gesture && gesture.type === "tap" && ptrs.size === 0 && e.type === "pointerup" && placing()) {
+      pin = screenToWorld(e.clientX, e.clientY); q.moved = true; // タップで置き直し
+      render(); updateUI();
+    }
+    if (ptrs.size === 0) {
+      gesture = null; if (e.pointerType === "mouse") svg.classList.remove("dragging");
+      if (shifted && drawn.mpp !== view.mpp) commitView();
+      else if (shifted && (Math.abs(shiftX) > padX() / 2 || Math.abs(shiftY) > padY() / 2)) { clearTimeout(commitT); commitT = setTimeout(commitView, 350); }
+      if (view.mpp !== renderedM) requestRender();
+    }
+    else if (gesture && gesture.type === "pinch") gesture = { type: "done" };
+  }
+  svg.addEventListener("pointerup", endPointer);
+  svg.addEventListener("pointercancel", endPointer);
+  svg.addEventListener("wheel", e => { e.preventDefault(); camTween = null; zoomAt(e.clientX, e.clientY, Math.exp(e.deltaY * 0.0015)); }, { passive: false });
+
+  // ---------- 描画 ----------
+  const reg = new Map();
+  let touched = new Set();
+  function E(key, tag, attrs, parent, text) {
+    let e = reg.get(key);
+    if (!e || e.parentNode !== parent) {
+      if (e) e.remove();
+      e = document.createElementNS(NS, tag);
+      parent.appendChild(e); reg.set(key, e);
+      if (fresh.has(key)) { e.classList.add("bloom"); fresh.delete(key); }
+    }
+    for (const k in attrs) {
+      if (k === "class") e.setAttribute("class", attrs[k] + (e.classList.contains("bloom") ? " bloom" : ""));
+      else e.setAttribute(k, attrs[k]);
+    }
+    if (text !== undefined && e.textContent !== text) e.textContent = text;
+    touched.add(key);
+    return e;
+  }
+  const diamond = (x, y, k) => `${x},${y - k} ${x + k},${y} ${x},${y + k} ${x - k},${y}`;
+  const hexa = (x, y, k) => [0, 1, 2, 3, 4, 5].map(i => { const t = Math.PI / 3 * i; return `${(x + k * Math.cos(t)).toFixed(2)},${(y + k * Math.sin(t)).toFixed(2)}`; }).join(" ");
+  const tri = (x, y, k) => `${x},${y - k * 1.15} ${x + k},${y + k * 0.6} ${x - k},${y + k * 0.6}`;
+  function placeNames(xy, grid, max, gap, avoid, skip) {
+    const by = new Map();
+    grid.near(xy[0], xy[1], 700, v => {
+      const p = v.l.pts[v.i], d = Math.hypot(p[0] - xy[0], p[1] - xy[1]);
+      if (d > 700) return;
+      const name = BASE.names[v.n];
+      if (skip.has(name)) return;
+      if (!by.has(name)) by.set(name, []);
+      by.get(name).push({ name, score: Math.abs(d - 260), l: v.l, i: v.i, x: p[0], y: p[1] });
+    });
+    const groups = [...by.values()].map(c => c.sort((a, b) => a.score - b.score)).sort((a, b) => a[0].score - b[0].score);
+    const placed = [];
+    for (const cands of groups) {
+      if (placed.length >= max) break;
+      const o = cands.find(o => !placed.some(p => Math.hypot(p.x - o.x, p.y - o.y) < gap) && !avoid.some(p => Math.hypot(p.x - o.x, p.y - o.y) < 160));
+      if (o) placed.push(o);
+    }
+    return placed.map(o => {
+      const a = o.l.pts[Math.max(0, o.i - 1)], b = o.l.pts[Math.min(o.l.pts.length - 1, o.i + 1)];
+      let ang = Math.atan2(b[1] - a[1], b[0] - a[0]) * 180 / Math.PI;
+      if (ang > 90) ang -= 180; if (ang < -90) ang += 180;
+      return { name: o.name, x: o.x, y: o.y, ang };
+    });
+  }
+  // いちばん近い名前のある道（出口の「面する通り」が出典にないとき、地図データから計算して出す）
+  function nearestRoad(xy, max) {
+    let best = null;
+    for (const g of [nameGrid, minorGrid]) g.near(xy[0], xy[1], max + 300, v => {
+      const pts = v.l.pts;
+      for (const j of [v.i - 1, v.i]) {
+        if (j < 0 || j + 1 >= pts.length) continue;
+        const a = pts[j], b = pts[j + 1], dx = b[0] - a[0], dy = b[1] - a[1], L = dx * dx + dy * dy;
+        const u = L ? Math.max(0, Math.min(1, ((xy[0] - a[0]) * dx + (xy[1] - a[1]) * dy) / L)) : 0;
+        const d = Math.hypot(a[0] + u * dx - xy[0], a[1] + u * dy - xy[1]);
+        if (d <= max && (!best || d < best.d)) best = { name: BASE.names[v.n], d };
+      }
+    });
+    return best;
+  }
+  const nameCache = new Map();
+  function nearNames(it) {
+    if (!nameCache.has(it.id)) nameCache.set(it.id, placeNames(it.xy, nameGrid, 8, 250, [], new Set()));
+    return nameCache.get(it.id);
+  }
+  function nearMinorNames(it, wide) {
+    const k = it.id + (wide ? "|w" : "|n");
+    if (!nameCache.has(k)) {
+      const major = nearNames(it), skip = new Set();
+      for (const o of major) { skip.add(o.name); skip.add(o.name + "り"); skip.add(o.name.replace(/り$/, "")); }
+      nameCache.set(k, wide ? placeNames(it.xy, minorGrid, 5, 300, major, skip) : placeNames(it.xy, minorGrid, 10, 160, major, skip));
+    }
+    return nameCache.get(k);
+  }
+  // 通りの名前を、線に沿って数か所に出す（答え合わせのあと）
+  function roadLabelSpots(it, n) {
+    const out = [], pts = it.pts, step = Math.max(1, Math.floor(pts.length / (n + 1)));
+    for (let i = step; i < pts.length - 1 && out.length < n; i += step) {
+      const a = pts[i - 1], b = pts[i + 1];
+      let ang = Math.atan2(b[1] - a[1], b[0] - a[0]) * 180 / Math.PI;
+      if (ang > 90) ang -= 180; if (ang < -90) ang += 180;
+      out.push({ x: pts[i][0], y: pts[i][1], ang });
+    }
+    return out;
+  }
+
+
+  // ---------- 地図の上の文字と印（画面の大きさで描く層） ----------
+  // 文字と印は、地図の絵（#map、拡大・縮小の途中は transform で伸び縮みさせている）とは別の層（#ov）に、画面のピクセルで描く。
+  // 位置だけを毎コマ「地図上の点 → 画面の点」で置き直すので、拡大・縮小の途中も文字の大きさは変わらない（Google マップと同じ。2026-12-08 開発者の希望）。
+  // 文字どうしが重なるときは、大事なもの（prio が小さいもの）を先に置き、重なる文字は隠す。
+  // 文字ごとに「この縮尺より寄ったら出す」（maxM：1px あたりの m）を持たせ、出る・隠れるときはふわっと（main.css の #ov .ov）
+  // 層が index.html に無いとき（公開の途中で古い index.html と新しい game.js が混ざったときなど）は、ここで作る
+  if (!$("ov")) svg.insertAdjacentHTML("afterend", '<svg id="ov" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible;pointer-events:none"><g id="ov-marks"></g><g id="ov-labels"></g></svg>');
+  const OVM = $("ov-marks"), OVL = $("ov-labels");
+  const ovReg = new Map();
+  let ovTouched = new Set(), ovSeq = 0;
+  // key ごとに1つ。(wx, wy) は地図上の点、attrs はその点を原点にしたピクセル
+  function O(key, wx, wy, layer, tag, attrs, text, opt) {
+    let r = ovReg.get(key);
+    if (!r || r.layer !== layer || r.tag !== tag) {
+      if (r) r.g.remove();
+      const g = document.createElementNS(NS, "g"), el = document.createElementNS(NS, tag);
+      g.setAttribute("class", "ov off"); g.appendChild(el); layer.appendChild(g);
+      r = { g, el, layer, tag, on: false, born: true };
+      ovReg.set(key, r);
+    }
+    for (const k in attrs) r.el.setAttribute(k, attrs[k]);
+    if (text !== undefined && r.el.textContent !== text) { r.el.textContent = text; r.tw = 0; }
+    Object.assign(r, { wx, wy, ang: 0, prio: 4, maxM: Infinity, lab: null, obst: 0, seq: ovSeq++ }, opt);
+    ovTouched.add(key);
+    return r.el;
+  }
+  // 文字。o：dx, dy（ずらし、px）、anchor、ang（傾き、度）、prio（0 は必ず出す）、maxM
+  function L(key, wx, wy, text, cls, size, o) {
+    o = o || {};
+    const anchor = o.anchor || "start", dx = o.dx || 0, dy = o.dy || 0;
+    O(key, wx, wy, OVL, "text", { x: dx, y: dy, class: "label " + (cls || ""), "font-size": size, "text-anchor": anchor, "stroke-width": o.sw || 3.5 }, text,
+      { ang: o.ang || 0, prio: o.prio == null ? 4 : o.prio, maxM: o.maxM || Infinity, lab: { size, anchor, dx, dy } });
+  }
+  // 重なりの判定：傾いた長方形どうし（分離軸）
+  const obb = (x, y, a, hw, hh) => ({ x, y, c: Math.cos(a), s: Math.sin(a), hw, hh });
+  function obbHit(A, B) {
+    const dx = B.x - A.x, dy = B.y - A.y;
+    for (const [nx, ny] of [[A.c, A.s], [-A.s, A.c], [B.c, B.s], [-B.s, B.c]]) {
+      const ra = A.hw * Math.abs(nx * A.c + ny * A.s) + A.hh * Math.abs(-nx * A.s + ny * A.c);
+      const rb = B.hw * Math.abs(nx * B.c + ny * B.s) + B.hh * Math.abs(-nx * B.s + ny * B.c);
+      if (Math.abs(nx * dx + ny * dy) > ra + rb) return false;
+    }
+    return true;
+  }
+  function labBox(r) {
+    const l = r.lab;
+    if (!r.tw) r.tw = (r.el.getComputedTextLength && r.el.getComputedTextLength()) || r.el.textContent.length * l.size;
+    const x0 = l.anchor === "middle" ? l.dx - r.tw / 2 : l.anchor === "end" ? l.dx - r.tw : l.dx;
+    const lx = x0 + r.tw / 2, ly = l.dy - l.size * 0.33, a = r.ang * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+    return obb(r.sx + lx * c - ly * s, r.sy + lx * s + ly * c, a, r.tw / 2 + 3, l.size * 0.62 + 2);
+  }
+  function ovShow(r, on) {
+    if (r.born) { void getComputedStyle(r.g).opacity; r.born = false; } // 出たばかり：いったん透明を確定させてから、ふわっと出す
+    if (r.on !== on) { r.on = on; r.g.classList.toggle("off", !on); }
+  }
+  function layoutOv() {
+    if (!W) return;
+    const k = 1 / view.mpp, ox = W / 2 - view.cx * k, oy = H / 2 - view.cy * k, M = view.mpp;
+    const boxes = [], labs = [];
+    // 画面からかなり外れた印・文字は、隠して位置も動かさない（2026-12-08）。大きく寄ると、出口などが画面の数千px外に並び、
+    //   それを毎コマ動かすと（#ov ははみ出しを見せる svg なので）描く範囲が大きくなって、iPhone で動き出しが重くなっていた
+    const FAR = 450;
+    for (const r of ovReg.values()) {
+      const sx = r.wx * k + ox, sy = r.wy * k + oy;
+      if (sx < -FAR || sx > W + FAR || sy < -FAR || sy > H + FAR) { if (!r.hid) { r.hid = true; r.g.style.display = "none"; } continue; }
+      if (r.hid) { r.hid = false; r.g.style.display = ""; }
+      const tf = `translate(${sx.toFixed(1)},${sy.toFixed(1)})` + (r.ang ? ` rotate(${r.ang.toFixed(1)})` : "");
+      if (r.tf !== tf) { r.g.setAttribute("transform", tf); r.tf = tf; }
+      r.sx = sx; r.sy = sy;
+      if (r.lab) { labs.push(r); continue; }
+      const on = M < r.maxM;
+      ovShow(r, on);
+      if (on && r.obst) boxes.push(obb(sx, sy, 0, r.obst, r.obst));
+    }
+    labs.sort((a, b) => a.prio - b.prio || a.seq - b.seq);
+    for (const r of labs) {
+      let on = M < r.maxM && r.sx > -400 && r.sx < W + 400 && r.sy > -200 && r.sy < H + 200;
+      if (on) {
+        const b = labBox(r);
+        if (r.prio > 0 && boxes.some(o => obbHit(o, b))) on = false;
+        else boxes.push(b);
+      }
+      ovShow(r, on);
+    }
+  }
+
+  function render() {
+    if (shifted) { clearTimeout(commitT); setViewBox(); }
+    touched = new Set(); ovTouched = new Set(); ovSeq = 0;
+    const m = view.mpp; renderedM = m;
+    const z = m > 30 ? "far" : m > 9 ? "mid" : "near";
+    if (svg.dataset.z !== z) svg.dataset.z = z;
+    const label = L;
+    const playing = (mode === "play" || mode === "test") && q;
+    const t = playing ? q.it : null;
+    // 初期ピンのある置く問題では、区の境界と区の名前を出さない（区で答えが分かってしまうため）
+    const hideWards = playing && q.kind === "place" && q.noWards && !q.answered;
+    G.wards.style.display = hideWards ? "none" : "";
+
+    for (const w of AREA_NAMES) {
+      if (!wardDone(w)) continue;
+      for (const it of wardItems(w)) if (placeable(it)) E(`pa:${w}:${it.id}`, "circle", { cx: it.xy[0], cy: it.xy[1], r: UC.paintR, class: "paint", "clip-path": CLIP[w] }, G.paint);
+    }
+    if (mode === "play" || mode === "test") {
+      if (!hideWards) for (const w of WARDS) label("wd:" + w.name, w.x, w.y, w.name, "ward", 15, { anchor: "middle", dy: 5, prio: 7, maxM: 45 });
+      // 紹介（新しい地点）は覚える場面なので、答え合わせのあとと同じく、まわりの施設・出口・通りの名前も出す（2026-12-08 開発者の希望）
+      const reveal = !!q && (q.answered || q.kind === "present");
+      // 出題中は、選択肢と正解の名前を地図に出さない
+      const hide = new Set(q && !reveal ? [q.it, ...(q.opts || [])] : []);
+      if (q && !reveal && placeable(q.it)) for (const o of ITEMS) if (o !== q.it && placeable(o) && o.name.slice(0, 2) === q.it.name.slice(0, 2)) hide.add(o);
+      const hideMark = q && !q.answered && (q.kind === "place") ? q.it : null;
+      // 交差点の問題では、その交差点が通る道路（5本のうち）を色で示す
+      if (t && t.kind === "x") for (const rid of (q && q.kind === "aspect" && !q.answered ? t.roads.slice(0, 1) : t.roads)) {
+        const r = RBY[rid]; if (!r) continue;
+        r.pieces.forEach((list, a) => list.forEach((pc, b) => E(`rr:${rid}:${a}:${b}`, "polyline", { points: pc.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "), class: "road-ref", stroke: r.color }, G.roads)));
+      }
+      // 見た交差点
+      for (const x of XS) {
+        if (!isSeen(x) || x === hideMark || x === t) continue;
+        if (q && q.kind === "place" && !q.answered && t && t.kind === "x" && x.roads.some(r => t.roads.includes(r))) continue;
+        if (q && q.answered && q.opts && q.opts.includes(x)) continue;
+        const sh = isMemorized(x);
+        O("x:" + x.id, x.xy[0], x.xy[1], OVM, "polygon", { points: diamond(0, 0, sh ? 5 : 4), class: "xd" + (sh ? " sharp" : "") });
+        if (!hide.has(x)) label("xl:" + x.id, x.xy[0], x.xy[1], x.name, sh ? "" : "faint", 11, { dx: 8, dy: -6, prio: 4, maxM: 9 });
+      }
+      svg.classList.toggle("ic-mode", !!(t && t.kind === "ic")); // IC・JCT の問題では首都高・高速道路の線を濃くする
+      // IC・JCT の問題では、見た IC・JCT を手がかりに出す（交差点と同じ扱い）
+      if (t && t.kind === "ic") for (const x of ICS) {
+        if (!isSeen(x) || x === hideMark || x === t) continue;
+        if (q && q.answered && q.opts && q.opts.includes(x)) continue;
+        const sh = isMemorized(x);
+        O("ic:" + x.id, x.xy[0], x.xy[1], OVM, "polygon", { points: hexa(0, 0, sh ? 5 : 4), class: "icd" + (sh ? " sharp" : "") });
+        if (!hide.has(x)) label("icl:" + x.id, x.xy[0], x.xy[1], x.name, sh ? "" : "faint", 11, { dx: 8, dy: -6, prio: 4, maxM: 12 });
+      }
+      // 出口と施設：出題中は出さない（地図は道路と駅の点だけ）。答え合わせのあと、正解のまわりだけ名前つきで出す
+      if (reveal && t && placeable(t)) {
+        const dOf = o => Math.hypot(o.xy[0] - t.xy[0], o.xy[1] - t.xy[1]);
+        for (const e of EXITS) {
+          if (e === t || (q.opts && q.opts.includes(e))) continue;
+          const d = dOf(e); if (d > C.review.exitR) continue;
+          if (onlyName(e)) {
+            // 番号の出口：番号（A1・3 など）だけを四角の札に入れて、出口の位置に置く（2026-12-08 開発者の希望。Google マップの出口の札のような見せ方）
+            const c = e.name.replace(/番?出口$/, ""), w = Math.max(16, c.length * 7 + 7);
+            O("ex:" + e.id, e.xy[0], e.xy[1], OVM, "rect", { x: -w / 2, y: -8, width: w, height: 16, rx: 2, class: "exb" }, undefined, { maxM: C.view.exitCodeM });
+            O("ext:" + e.id, e.xy[0], e.xy[1], OVM, "text", { x: 0, y: 4, "text-anchor": "middle", "font-size": 11, class: "exb-t" }, c, { maxM: C.view.exitCodeM });
+            continue;
+          }
+          O("ex:" + e.id, e.xy[0], e.xy[1], OVM, "rect", { x: -3.5, y: -3.5, width: 7, height: 7, class: "exd" });
+          label("exl:" + e.id, e.xy[0], e.xy[1], `${e.station}駅 ${e.name}`, "", 11, { dx: 6, dy: -5, prio: 4, maxM: 8 });
+        }
+        // 施設：150m以内はいつも名前つき。その外（facR以内）は、近づいたときだけ。多すぎないよう近い順に facMax まで
+        const fs = FACS.filter(f => f !== t && !(q.opts && q.opts.includes(f))).map(f => ({ f, d: dOf(f) })).filter(o => o.d <= C.review.facR).sort((a, b) => a.d - b.d).slice(0, C.review.facMax);
+        for (const { f, d } of fs) {
+          const near = d <= C.review.facNear;
+          const pres = q.kind === "present"; // 紹介では、まわりの施設はいつも名前つき（覚える場面）
+          const always = near || pres;
+          O("fc:" + f.id, f.xy[0], f.xy[1], OVM, "polygon", { points: tri(0, 0, 5), class: "fcd" }, undefined, { maxM: always ? Infinity : 10 });
+          label("fcl:" + f.id, f.xy[0], f.xy[1], f.name, near ? "" : "faint", near ? 11 : 10, { dx: 7, dy: -5, prio: near ? 4 : 5, maxM: always ? Infinity : 5 });
+        }
+      }
+      // 駅：主要8駅と、見た駅（手がかり）
+      for (const it of ITEMS) {
+        if (it.kind !== "station" || it === hideMark || it === t) continue;
+        if (!MAJOR.has(it.sid) && !isSeen(it)) continue;
+        if (q && q.answered && q.opts && q.opts.includes(it)) continue;
+        const major = MAJOR.has(it.sid);
+        O("st:" + it.id, it.xy[0], it.xy[1], OVM, "circle", { cx: 0, cy: 0, r: major ? 5 : 4, class: "dot" });
+        if (!hide.has(it)) label("stl:" + it.id, it.xy[0], it.xy[1], it.name, "", 13, { dx: 8, dy: 4, prio: major ? 2 : 3, maxM: major ? Infinity : 32 });
+      }
+    }
+
+    if (playing) {
+      const answered = q.answered;
+      // 答え合わせのあと・紹介：まわりの通りの名前
+      if ((answered || q.kind === "present") && placeable(t)) {
+        // 通りの名前は、ある程度寄ってから出す（幹線 ROAD_NAME_M、細い通りは MINOR_NAME_M、さらに寄ると MINOR_FULL_M でもっと）
+        for (const nl of nearNames(t)) label("nl:" + nl.name, nl.x, nl.y, nl.name, "roadname", 12, { anchor: "middle", dy: 4, ang: nl.ang, prio: 3, maxM: ROAD_NAME_M });
+        const wide = new Set(nearMinorNames(t, true).map(o => o.name));
+        for (const nl of nearMinorNames(t, false)) label("nm:" + nl.name, nl.x, nl.y, nl.name, "roadname minor", 11, { anchor: "middle", dy: 4, ang: nl.ang, sw: 3.2, prio: 6, maxM: wide.has(nl.name) ? MINOR_NAME_M : MINOR_FULL_M });
+      }
+      const showTarget = q.kind !== "place" || answered;
+      if (q.kind === "aspect") { drawItem(t, "t", answered ? "right" : "ask", label, m, answered || q.aspect !== "use"); }
+      // 選択肢の本当の場所（4択の答え合わせ）
+      if (answered && q.opts) for (const o of q.opts) {
+        if (o === t) continue;
+        const cls = o === q.picked ? "wrong" : "";
+        drawItem(o, "o", cls, label, m, true);
+      }
+      if (answered && q.other) drawItem(q.other, "other", "wrong", label, m, true);
+      if (showTarget && q.kind !== "aspect" && q.kind !== "addr" && q.kind !== "route" && q.kind !== "fac") drawItem(t, "t", answered ? "right" : "ask", label, m, answered || q.kind === "present");
+      if (q.kind === "addr") drawAddr(label);
+      if (q.kind === "route") drawRoute(label);
+      if (q.kind === "fac") drawFac(label);
+      if (q.kind === "place") {
+        if (!answered && pin) {
+          O("pinring", pin[0], pin[1], OVM, "circle", { cx: 0, cy: 0, r: 15, class: "pin-ring" + (q.noWards && !q.moved ? " start" : "") });
+          O("pin", pin[0], pin[1], OVM, "circle", { cx: 0, cy: 0, r: 7, class: "pin" }, undefined, { obst: 8 });
+        }
+        if (answered) {
+          const res = q.result;
+          E("err", "line", { x1: res.tap[0], y1: res.tap[1], x2: t.xy[0], y2: t.xy[1], class: "err" }, G.marks);
+          O("g:ans", res.tap[0], res.tap[1], OVM, "circle", { cx: 0, cy: 0, r: 6, class: "pin" }, undefined, { obst: 7 });
+          label("gd:ans", (res.tap[0] + t.xy[0]) / 2, (res.tap[1] + t.xy[1]) / 2, fmt(res.d), "dist " + (gradeOf(t, res.d) <= 1 ? "good" : "miss"), 14, { anchor: "middle", dy: 18, prio: 0 });
+          // 置いた所の名前（いちばん近い地点）
+          if (res.near && res.near !== t) label("gn:ans", res.tap[0], res.tap[1], `置いた所：${res.near.name}の${res.nearDir} ${fmt(res.nearD)}`, "guesslabel", 11, { anchor: "middle", dy: 20, prio: 0 });
+        }
+      }
+    }
+    for (const [k, e] of reg) if (!touched.has(k)) { e.remove(); reg.delete(k); }
+    for (const [k, r] of ovReg) if (!ovTouched.has(k)) { r.g.remove(); ovReg.delete(k); }
+    layoutOv();
+  }
+  // 地点を1つ描く。kind ごとの形（駅＝丸、交差点＝ひし形、通り＝太い線）
+  function drawItem(it, key, cls, label, m, named) {
+    const k = key + ":" + it.id, pr = key === "t" ? 0 : 1;
+    if (it.kind === "road") {
+      E(k, "path", { d: it.d, class: "road-hl " + cls }, G.hl);
+      // 起点と終点（新しい通りを見せるとき・答え合わせのあと）。位置の分かった端だけ印を出す
+      if (named && key === "t") for (const e of it.endPts) {
+        if (e.xy) {
+          O(k + ":e" + e.role, e.xy[0], e.xy[1], OVM, "rect", { x: -5, y: -5, width: 10, height: 10, class: "road-end" }, undefined, { obst: 6 });
+          label(k + ":el" + e.role, e.xy[0], e.xy[1], `${e.role}：${endLabel(e)}`, "endlabel", 12, { dx: 9, dy: 4, prio: pr });
+        } else if (e.near) {
+          // 位置を確かめられない端：線の端に、方向だけを示す（都外は「この先」、都内は「付近」）
+          O(k + ":e" + e.role, e.near[0], e.near[1], OVM, "circle", { cx: 0, cy: 0, r: 4, class: "road-end near" }, undefined, { obst: 5 });
+          label(k + ":el" + e.role, e.near[0], e.near[1], `${e.role}：${endLabel(e)}（${e.outside || e.beyond ? "この先" : "付近"}）`, "endlabel near", 12, { dx: 9, dy: 4, prio: pr });
+        }
+      }
+      if (named) for (const [i, s] of roadLabelSpots(it, 3).entries()) label(k + ":l" + i, s.x, s.y, it.name, "roadname " + (cls === "right" ? "good" : cls === "wrong" ? "miss" : ""), 13, { anchor: "middle", dy: 4, ang: s.ang, prio: 1 });
+      return;
+    }
+    const big = cls === "ask" || cls === "right", [X, Y] = it.xy, ob = { obst: big ? 9 : 7 };
+    if (it.kind === "facility") {
+      if (cls === "ask") O(k + ":ring", X, Y, OVM, "circle", { cx: 0, cy: 0, r: 18, class: "xq-ring" });
+      O(k, X, Y, OVM, "polygon", { points: tri(0, 0, big ? 9 : 6), class: "fco " + cls }, undefined, ob);
+    } else if (it.kind === "exit") {
+      if (cls === "ask") O(k + ":ring", X, Y, OVM, "circle", { cx: 0, cy: 0, r: 14, class: "xq-ring" });
+      const r = big ? 6 : 4.5;
+      O(k, X, Y, OVM, "rect", { x: -r, y: -r, width: 2 * r, height: 2 * r, class: "exo " + cls }, undefined, ob);
+    } else if (it.kind === "ic") {
+      if (cls === "ask") O(k + ":ring", X, Y, OVM, "circle", { cx: 0, cy: 0, r: 18, class: "xq-ring" });
+      O(k, X, Y, OVM, "polygon", { points: hexa(0, 0, big ? 8 : 6), class: "ico " + cls }, undefined, ob);
+    } else if (it.kind === "station") {
+      if (cls === "ask") O(k + ":ring", X, Y, OVM, "circle", { cx: 0, cy: 0, r: 18, class: "xq-ring" });
+      O(k, X, Y, OVM, "circle", { cx: 0, cy: 0, r: big ? 8 : 6, class: "sto " + cls }, undefined, ob);
+    } else {
+      if (cls === "ask") O(k + ":ring", X, Y, OVM, "circle", { cx: 0, cy: 0, r: 18, class: "xq-ring" });
+      O(k, X, Y, OVM, "polygon", { points: diamond(0, 0, big ? 8 : 6), class: (cls === "ask" ? "xq" : "xo ") + " " + cls }, undefined, ob);
+    }
+    if (named) label(k + ":l", X, Y, it.name, cls === "right" || cls === "ask" ? "good" : cls === "wrong" ? "miss" : "", big ? 15 : 12, { dx: 11, dy: -9, prio: pr });
+  }
+
+  // ---------- 反復（覚えた地点の出題の間隔） ----------
+  const DAY = 864e5, SRS = C.srs.days;
+  function srsSet(st, lvl) { lvl = Math.max(0, Math.min(SRS.length - 1, lvl)); st.srs = { lvl, due: Date.now() + SRS[lvl] * DAY }; }
+  const isDue = it => { const st = peek(it); return !!(st && st.srs && st.srs.due <= Date.now()); };
+  // 覚えた地点に入力で答えたとき：日が来ていて正解なら間隔をのばす。外したら1段戻す
+  function srsAnswer(st, ok) {
+    if (!st.srs) { if (ok) srsSet(st, 0); return; }
+    if (!ok) srsSet(st, st.srs.lvl - 1);
+    else if (st.srs.due <= Date.now()) srsSet(st, st.srs.lvl + 1);
+  }
+  function addReview(it) { if (!S.reviewQ.includes(it.id)) S.reviewQ.push(it.id); }
+
+  // ---------- 出題 ----------
+  const cfg = C.stage;
+  const since = (st, k) => st[k] == null ? Infinity : S.qn - st[k];
+  // 新しく出会える地点：見た地点（はじめは主要8駅）の近く
+  function frontier() {
+    const anchors = new Grid(1000);
+    let nA = 0;
+    for (const it of ITEMS) if (isSeen(it) && placeable(it)) { anchors.add(it.xy[0], it.xy[1], it); nA++; }
+    for (const s of STATIONS) if (MAJOR.has(s.id)) { anchors.add(s.xy[0], s.xy[1], s); nA++; }
+    const R = C.frontierR, out = [];
+    const near = (x, y) => { let hit = false; anchors.near(x, y, R, v => { if (!hit && Math.hypot(v.xy[0] - x, v.xy[1] - y) <= R) hit = true; }); return hit; };
+    for (const it of ITEMS) {
+      if (isSeen(it) || !usable(it)) continue;
+      if (placeable(it)) { if (near(it.xy[0], it.xy[1])) out.push(it); }
+      else { for (let i = 0; i < it.pts.length; i += 3) if (near(it.pts[i][0], it.pts[i][1])) { out.push(it); break; } }
+    }
+    if (!out.length) {
+      const rest = ITEMS.filter(it => !isSeen(it) && placeable(it) && usable(it));
+      if (rest.length) {
+        // 見た地点にいちばん近いもの
+        let best = rest[0], bd = Infinity;
+        for (const it of rest) for (const a of ITEMS) if (isSeen(a) && placeable(a)) { const d = Math.hypot(a.xy[0] - it.xy[0], a.xy[1] - it.xy[1]); if (d < bd) { bd = d; best = it; } }
+        out.push(best);
+      } else out.push(...ITEMS.filter(it => !isSeen(it) && usable(it)));
+    }
+    return out;
+  }
+  // 4択のダミー：同じ種類で近いもの（交差点は同じ道路を優先、通りは交わる・近い通り）
+  function distractors(t) {
+    let cands;
+    if (t.kind === "road") cands = [...(roadNear.get(t) || new Map()).entries()].filter(([o]) => o.name !== t.name).sort((a, b) => a[1] - b[1]).map(([o]) => o);
+    else cands = ITEMS.filter(o => o.kind === t.kind && o !== t && o.name !== t.name)
+      .filter(o => t.kind !== "exit" || !onlyPlace(o))
+      .map(o => ({ o, d: Math.hypot(o.xy[0] - t.xy[0], o.xy[1] - t.xy[1]) * (t.kind === "x" && o.roads.some(r => t.roads.includes(r)) ? 0.6 : t.kind === "exit" && stationOfExit.get(o) === stationOfExit.get(t) ? 0.3 : 1) }))
+      .sort((a, b) => a.d - b.d).map(v => v.o);
+    if (cands.length < 3) cands = cands.concat(shuffle(ITEMS.filter(o => o.kind === t.kind && o !== t && !cands.includes(o))));
+    return shuffle(cands.slice(0, 6)).slice(0, 3);
+  }
+  function make(kind, it, extra) {
+    const qq = { kind, it, ...(extra || {}) };
+    if (kind === "choice") qq.opts = shuffle([it, ...distractors(it)]);
+    if (kind === "input") qq.hintable = (peek(it) || {}).stage === 3 && !(peek(it) || {}).claimed;
+    return qq;
+  }
+  // 路線・交わる通りの問題（「aspect」）。当てはまるものは1つとは限らない（複数選んで「答える」）。
+  // ダミーは近くの駅・交差点の路線・通りのうち、ここに当てはまらないもの
+  // 路線名の書き方をそろえる：新宿区の駅（items.js の lines）は「JR山手線」「東京メトロ東西線」、
+  // 駅の情報（station_info.js）は会社と路線が別（「JR東日本」「山手線」）。そろえないと同じ路線が別物になり、
+  // 正解の「山手線」がダミーに入っていた（2026-12-08）。駅の情報の側を lines の書き方に直す
+  const LINE_FIX = { "中央・総武線各駅停車": "JR中央・総武線（各駅停車）", "中央線快速": "JR中央線（快速）", "井の頭線": "京王井の頭線", "小田原線": "小田急小田原線" };
+  const OP_PREFIX = { "JR東日本": "JR", "JR東海": "JR", "東京メトロ": "東京メトロ", "都営地下鉄": "都営", "東京都交通局": "", "西武鉄道": "西武", "東武鉄道": "東武", "東急電鉄": "東急", "京王電鉄": "京王", "小田急電鉄": "小田急", "京成電鉄": "京成", "京急電鉄": "京急" };
+  const lineName = (op, name) => {
+    if (LINE_FIX[name]) return LINE_FIX[name];
+    const pre = OP_PREFIX[op] || "";
+    return pre && !name.startsWith(pre) ? pre + name : name;
+  };
+  const linesOf = it => it.lines || (it.info ? [...new Set(it.info.lines.flatMap(l => l.lines.map(n => lineName(l.operator, n))))] : []);
+  const crossOf = it => it.kind === "x" ? [...it.roadNames.slice(1), ...(it.cross || [])] : [];
+  // 施設の用途の問題（「この施設の用途は？」）は出さない：東京は施設が密集していて、印だけで用途を当てるのは大ざっぱ（2026-12-08 開発者の判断）
+  function makeAspect(it) {
+    let aspect, correct, pool;
+    if (it.kind === "station" && linesOf(it).length) {
+      aspect = "line"; correct = linesOf(it);
+      const near = ITEMS.filter(o => o.kind === "station" && o !== it).sort((a, b) => Math.hypot(a.xy[0] - it.xy[0], a.xy[1] - it.xy[1]) - Math.hypot(b.xy[0] - it.xy[0], b.xy[1] - it.xy[1]));
+      pool = [...new Set(near.flatMap(linesOf))].filter(l => !correct.includes(l));
+    } else if (it.kind === "x" && crossOf(it).length) {
+      aspect = "cross"; correct = crossOf(it).map(c => crossName(it, c));
+      const near = XS.filter(o => o !== it).sort((a, b) => Math.hypot(a.xy[0] - it.xy[0], a.xy[1] - it.xy[1]) - Math.hypot(b.xy[0] - it.xy[0], b.xy[1] - it.xy[1]));
+      pool = [...new Set(near.flatMap(o => [...o.roadNames, ...(o.cross || []).map(c => crossName(o, c))]))].filter(n => !correct.includes(n) && n !== it.roadNames[0]);
+    } else return null;
+    if (pool.length < 3) return null;
+    // 4つの選択肢のうち、当てはまるものを1〜3つ（当てはまるものの数まで）入れる。少なくとも1つはダミー
+    const k = 1 + Math.floor(Math.random() * Math.min(3, correct.length));
+    const rights = shuffle(correct.slice()).slice(0, k);
+    return { kind: "aspect", it, aspect, correct, rights, sel: [], choices: shuffle([...rights, ...shuffle(pool.slice(0, 8)).slice(0, 4 - k)]) };
+  }
+  // 選択肢を選ぶ・外す（「答える」で答え合わせ）
+  function toggleAspect(c) {
+    if (!q || q.answered || q.kind !== "aspect") return;
+    q.sel = q.sel.includes(c) ? q.sel.filter(x => x !== c) : [...q.sel, c];
+    updateUI();
+  }
+  function answerAspect() {
+    if (!q || q.answered || !q.sel.length) return;
+    // 正解：当てはまるものを全部選び、当てはまらないものを1つも選んでいない
+    const it = q.it, st = stOf(it), ok = q.rights.every(c => q.sel.includes(c)) && q.sel.every(c => q.correct.includes(c));
+    touch(st);
+    if (ok) { st.ok1 += 1; if (st.ok1 >= cfg.choiceToInput && st.stage < 3) { st.stage = 3; toast(`段階が上がった　<b>${esc(it.name)}</b>：次からは名前を入力`, "", 500); } }
+    else st.ok1 = 0;
+    save();
+    q.answered = true; q.ok = ok;
+    playSE(ok ? "ok" : "ng");
+    render(); updateUI();
+  }
+  // 段階から、その地点に今出す問題を決める（出せないときは null）
+  function questionFor(it, relax) {
+    const st = stOf(it), pc = C.pick.placeShare;
+    const gapOK = relax || since(st, "lastQ") > cfg.gapAny;
+    const presentOK = relax || since(st, "presentQ") > cfg.gapAfterPresent;
+    if (!gapOK) return null;
+    if (st.claimed && st.stage < 4) return onlyPlace(it) ? make("place", it, { claimedQ: true }) : make("input", it, { claimedQ: true }); // 「知ってる」の確かめ
+    const canPlace = placeable(it) && presentOK && !onlyName(it);
+    // 方角の出口（東口など）は位置の問題だけ（名前が答えを漏らすので、4択・入力には出さない）
+    if (onlyPlace(it) && st.stage != null && st.stage !== 0) {
+      if (!presentOK) return null;
+      if (st.stage === 3 && !relax && (st.okDays || []).includes(today())) return null;
+      return make("place", it);
+    }
+    switch (st.stage) {
+      case null: return S.settings.startAt4 ? make("input", it, { skipped: true }) : make("present", it);
+      case 0: return make("present", it);
+      case 1: case 2: {
+        if (!presentOK) return null;
+        if (Math.random() < C.pick.aspectShare) { const a = makeAspect(it); if (a) return a; }
+        return canPlace && Math.random() < pc ? make("place", it) : make("choice", it);
+      }
+      case 3:
+        // 今日すでにヒントなしで正解した地点は、今日はもう入力では出さない（「覚えた」は別の日の2回目の正解で決まる）
+        if (!relax && (st.okDays || []).includes(today())) return canPlace && st.place.n === 0 ? make("place", it) : null;
+        // まだ一度も置いていない地点は、置く問題を多めに（覚えた＝入力の正解＋置く1回）
+        if (canPlace && (C.stage.placeToMemorize && st.place.n === 0 ? Math.random() < 0.6 : Math.random() < pc * 0.6)) return make("place", it);
+        return make("input", it);
+      default:
+        if (Math.random() < C.pick.aspectShare * 0.6) { const a = makeAspect(it); if (a) return a; }
+        if (canPlace && Math.random() < pc) return make("place", it);
+        return make("input", it);
+    }
+  }
+  // 単元の中の新しい地点：小さい単元は並び順の先頭から。大きい単元（区全体・全域など）は、見た地点の近くから
+  function frontierIn(scope) {
+    const rest = scope.filter(it => !isSeen(it));
+    if (rest.length <= 12) return rest.slice(0, 1);
+    const set = new Set(rest), f = frontier().filter(it => set.has(it));
+    return f.length ? f : rest.slice(0, 1);
+  }
+  function choose(scope) {
+    S.reviewQ = (S.reviewQ || []).filter(id => IBY[id]);
+    const inScope = it => !scope || scope.includes(it);
+    const seen = (scope || ITEMS.filter(usable)).filter(isSeen);
+    const learning = seen.filter(it => stOf(it).stage < 4 || !isMemorized(it));
+    const known = seen.filter(isMemorized);
+    const due = known.filter(isDue);
+    const notDue = known.filter(it => !isDue(it) && placeable(it)); // 日が来ていない地点は、置く問題（精度）にだけ使う
+    for (let relax = 0; relax < 2; relax++) {
+      // テストで外した地点を優先して復習する
+      const rid = S.reviewQ.find(id => inScope(IBY[id]));
+      if (rid && Math.random() < 0.5) {
+        const it = IBY[rid], qq = questionFor(it, relax);
+        if (qq && qq.it.id !== lastId) { S.reviewQ = S.reviewQ.filter(id => id !== rid); return qq; }
+      }
+      const cats = [];
+      const front = scope ? frontierIn(scope) : frontier();
+      if (front.length) cats.push({ w: learning.length > C.pick.busyLearning ? C.pick.freshBusy : C.pick.fresh, list: front });
+      if (learning.length) cats.push({ w: C.pick.learning, list: learning });
+      if (due.length) cats.push({ w: C.pick.due, list: due, inputOnly: true }); // 復習は名前の入力で
+      if (notDue.length) cats.push({ w: C.pick.known, list: notDue, placeOnly: true });
+      for (let tries = 0; tries < 30 && cats.length; tries++) {
+        const total = cats.reduce((s, c) => s + c.w, 0);
+        let r = Math.random() * total;
+        const c = cats.find(c => (r -= c.w) < 0) || cats[cats.length - 1];
+        const it = pick(c.list);
+        if (it.id === lastId) continue;
+        const gapOK = relax || since(stOf(it), "lastQ") > cfg.gapAny;
+        const qq = c.placeOnly ? (gapOK ? make("place", it) : null) : c.inputOnly ? (gapOK ? make("input", it) : null) : questionFor(it, relax);
+        if (qq) return qq;
+      }
+    }
+    const rest = scope ? scope.filter(x => x.id !== lastId) : null;
+    const it = pick(scope ? (rest.length ? rest : scope) : frontier());
+    return questionFor(it, true);
+  }
+  // ---------- 駅名ドリル（2026-12-08） ----------
+  // 区の駅の名前を4択だけで20問。段階は正解で1つ上がるが 3 まで（4 は通常の出題の入力でだけ）。解説は出さない
+  // ダミー：同じ路線の前後の駅（items.js の nb。OSM の停車順から）→ その先の駅 → 近い駅
+  function drillDistractors(t) {
+    const ok = o => o && o !== t && o.name !== t.name && usable(o);
+    // 路線のドリルでは、その路線の駅を優先する
+    const L = session && session.unit && session.unit.ft === "line" ? new Set(LINE_ST[session.unit.fv] || []) : null;
+    const onL = o => !L || L.has(o);
+    const nb = o => (o.nb || []).map(id => IBY[id]).filter(Boolean);
+    // 前後の駅（その路線）→ その先の駅（その路線）→ 前後の駅（ほかの路線）→ 近い駅（その路線を先に）
+    const n0 = nb(t).filter(ok), out = [];
+    const put = list => { for (const o of list) if (out.length < 3 && !out.some(x => x.name === o.name)) out.push(o); };
+    put(shuffle(n0.filter(onL)));
+    if (out.length < 3) put(shuffle([...new Set(n0.filter(onL).flatMap(nb))].filter(o => ok(o) && onL(o))));
+    if (out.length < 3) put(shuffle(n0.filter(o => !onL(o))));
+    if (out.length < 3) for (const o of STATION_ITEMS.filter(ok).sort((a, b) => (onL(b) ? 1 : 0) - (onL(a) ? 1 : 0)).sort((a, b) => Math.hypot(a.xy[0] - t.xy[0], a.xy[1] - t.xy[1]) - Math.hypot(b.xy[0] - t.xy[0], b.xy[1] - t.xy[1]))) if (out.length < 3 && !out.some(x => x.name === o.name)) out.push(o);
+    return out;
+  }
+  function drillQuestion() {
+    const pool = session.unit.items.filter(usable);
+    // 段階の低い駅ほど出やすく。同じ駅を続けない
+    const cands = pool.filter(it => it.id !== lastId), list = cands.length ? cands : pool;
+    const w = it => { const st = peek(it); const g = st && st.stage != null ? st.stage : 0; return g >= 4 ? 1 : 4 - Math.min(3, g); };
+    const tot = list.reduce((a, it) => a + w(it), 0); let r = Math.random() * tot;
+    const it = list.find(it => (r -= w(it)) < 0) || list[list.length - 1];
+    return { kind: "choice", it, drill: true, opts: shuffle([it, ...drillDistractors(it)]) };
+  }
+  // 復習：復習の日が来た「覚えた」地点と、テストで外した地点だけ（新しい地点は混ぜない。新しい地点は「続きから」で）
+  function reviewPool() {
+    const due = ITEMS.filter(it => usable(it) && isMemorized(it) && isDue(it));
+    const rev = []; // 復習は「復習の日が来た地点」だけ（2026-12-08。テストで外した地点は単元の出題で優先する）
+    return { due, rev, n: due.length + rev.length };
+  }
+  function reviewQuestion() {
+    const R = reviewPool();
+    for (let relax = 0; relax < 2; relax++) {
+      for (const [list, kind] of [[R.due, "input"], [R.rev, null]]) for (const it of shuffle(list.slice())) {
+        if (it.id === lastId && R.n > 1) continue;
+        const qq = kind === "input" ? make("input", it) : questionFor(it, relax);
+        if (qq) { if (list === R.rev) S.reviewQ = S.reviewQ.filter(id => id !== it.id); return qq; }
+      }
+    }
+    return null;
+  }
+  // 続きから：前に遊んだ単元（覚え終わっていたら、次のまだの単元）
+  // 続きから：前回の単元をそのまま再開（覚え終わっていたら、同じ一覧の次のまだの単元）。はじめてのときはおすすめ
+  function continueUnit() {
+    const last = unitById(S.lastUnit);
+    if (last && !unitDone(last)) return last;
+    if (last) return nextUnitAfter(last);
+    return S.answers ? null : recommendUnit();
+  }
+  // 直近の単元（最大5件）：覚え終わった単元と、制覇した区の単元は出さない
+  function recentUnits() {
+    return (S.recent || []).map(unitById).filter(u => u && !unitDone(u) && !(u.ft === "ward" && wardDone(u.fv))).slice(0, 5);
+  }
+  // 開いたまま始めていない（どの地点も答えていない）単元：開いてから3日たったら知らせる
+  const notStarted = u => { const t = (S.unitOpen || {})[u.id]; return !!t && Date.now() - t >= 3 * DAY && !u.items.some(it => { const st = peek(it); return st && st.stage != null && st.stage >= 1; }); };
+  // 遊ぶ区切り：復習（review）・単元（unit）・全域で自由に（free）
+  let session = null;
+  function startSession(type, unit) {
+    if (type === "unit" && unit) {
+      S.lastUnit = unit.id;
+      S.recent = [unit.id, ...(S.recent || []).filter(id => id !== unit.id)].slice(0, 20);
+      S.unitOpen = S.unitOpen || {}; if (!S.unitOpen[unit.id]) S.unitOpen[unit.id] = Date.now();
+      save();
+    }
+    const len = type === "review" ? Math.min(UC.reviewLen, reviewPool().n) : type === "unit" ? UC.sessionLen : type === "drill" ? C.drill.len : type === "ex" ? C.ex.len : type === "route" ? C.route.len : type === "fac" ? C.ex.len : Infinity;
+    session = { type, unit: unit || null, n: 0, len, wasDone: unit && type === "unit" ? unitDone(unit) : false, ok: 0, ms: 0 };
+    nextQuestion();
+  }
+  function homeFor(qq) {
+    const it = qq.it;
+    if (qq.kind === "place" && it.kind === "exit") {
+      // 出口を置く問題：その駅の出口が全部入る範囲
+      return frameOf(ITEMS.filter(o => o.kind === "exit" && o.station === it.station).map(o => o.xy), 700);
+    }
+    if (qq.kind === "place") {
+      if (it.kind === "x") { const pts = []; for (const rid of it.roads) for (const a of RBY[rid].axis) pts.push([a.x, a.y]); return frameOf(pts, 5000); }
+      // 「〇〇はどこ？」：引きすぎると拡大の手間がかかるので、1.6km が約100px の縮尺（config の place.viewMpp）で、
+      // その単元の区（単元でないときは地点の区）のおよそ中央を映す（開発者の希望）
+      const wn = (session && session.type === "unit" && session.unit && session.unit.ft === "ward" && session.unit.fv) || WARD.get(it);
+      const wc = WARDS.find(w => w.name === wn) || WARDS.find(w => w.name === WARD.get(it));
+      const mpp = C.place.viewMpp || 16;
+      if (wc) {
+        let cx = wc.x, cy = wc.y;
+        if (qq.noWards) {
+          // 初期ピンあり（ピンは画面の中央から始まる）：正解が中央に近すぎたら、中央を正解から離す（中央＝正解にならないように）
+          const dx = cx - it.xy[0], dy = cy - it.xy[1], d = Math.hypot(dx, dy), need = C.place.offsetMin;
+          if (d < need) { const a = d > 1 ? Math.atan2(dy, dx) : Math.random() * Math.PI * 2; cx = it.xy[0] + Math.cos(a) * need; cy = it.xy[1] + Math.sin(a) * need; }
+        }
+        return { cx, cy: cy - ((PAD_TOP - PAD_BOT) / 2) * mpp, mpp };
+      }
+      const a = Math.random() * Math.PI * 2, d = 2500;
+      return frameOf([[it.xy[0] + Math.cos(a) * d - 6000, it.xy[1] + Math.sin(a) * d - 6000], [it.xy[0] + Math.cos(a) * d + 6000, it.xy[1] + Math.sin(a) * d + 6000]], 12000);
+    }
+    if (it.kind === "x" || it.kind === "exit") { const mpp = C.view.xScaleM / (it.kind === "exit" ? 250 : 100); return { cx: it.xy[0], cy: it.xy[1] - ((PAD_TOP - PAD_BOT) / 2) * mpp, mpp }; }
+    return frameOf(framePts(it), it.kind === "road" ? 3000 : 2600);
+  }
+  function startQuestion(qq) {
+    q = qq; pin = null;
+    if (!q) return;
+    if (!q.test) mode = "play";
+    lastId = q.it.id;
+    if (q.kind === "place") {
+      q.noWards = stOf(q.it).place.n === 0 && q.it.kind !== "exit"; // 1回目だけ初期ピン（2回目以降は何もない所から）。改札は駅のまわりだけ
+    }
+    q.home = homeFor(q); q.t0 = Date.now();
+    if (q.kind === "place" && q.noWards) { pin = [q.home.cx, q.home.cy + ((PAD_TOP - PAD_BOT) / 2) * q.home.mpp]; q.moved = false; }
+    animateView(q.home, 600);
+    render(); updateUI();
+    if (q.kind === "input") setTimeout(() => { const f = document.querySelector("#bar input.answer"); if (f) f.focus({ preventScroll: true }); }, 650);
+  }
+  function nextQuestion() {
+    if (session && session.type === "unit" && !session.wasDone && unitDone(session.unit)) { session.wasDone = true; mode = "unitdone"; q = null; render(); updateUI(); return; }
+    if (session && session.n >= session.len) { mode = "sessionend"; q = null; render(); updateUI(); return; }
+    mode = "play";
+    if (session && session.type === "drill") return startQuestion(drillQuestion());
+    if (session && session.type === "ex") return startExQuestion();
+    if (session && session.type === "route") return startRouteQuestion();
+    if (session && session.type === "fac") return startFxQuestion();
+    if (session && session.type === "review") {
+      const qq = reviewQuestion();
+      if (!qq) { mode = "sessionend"; q = null; render(); updateUI(); return; }
+      return startQuestion(qq);
+    }
+    startQuestion(choose(session && session.type === "unit" ? session.unit.items : null));
+  }
+
+  // ---------- 採点 ----------
+  // ずれの評価（0 ぴったり・1 近い・2 おしい・3 遠い）。近い以上なら緑で出す。駅は駅版、交差点は交差点版と同じ目安
+  const GRADE = { station: [300, 1000, 3000], x: [60, 200, 600], exit: [150, 300, 600], facility: [100, 300, 900], ic: [200, 500, 1200] }; // 出口は半径150m（2026-12-08）
+  const gradeOf = (it, d) => { const g = GRADE[it.kind] || GRADE.x; return d <= g[0] ? 0 : d <= g[1] ? 1 : d <= g[2] ? 2 : 3; };
+  const today = () => new Date().toLocaleDateString("sv");
+  // count=false：新しい地点の紹介。今日の問題数・連続日数・セッションの問題数に数えない
+  function touch(st, count = true) {
+    st.lastQ = S.qn; S.qn += 1;
+    if (!count) return;
+    S.answers += 1; S.days[today()] = (S.days[today()] || 0) + 1; if (session) session.n += 1;
+  }
+  // 続けて遊んだ日数（1問でも答えた日が何日続いているか。今日まだ答えていなければ昨日まで）
+  function streak() {
+    const d = new Date(); let n = 0;
+    if (!(S.days[today()] > 0)) d.setDate(d.getDate() - 1);
+    for (;;) { const k = d.toLocaleDateString("sv"); if (S.days[k] > 0) { n++; d.setDate(d.getDate() - 1); } else break; }
+    return n;
+  }
+  // ---------- 効果音（正解・不正解） ----------
+  const SE_FILES = { ok: "se/correct.mp3", ng: "se/wrong.mp3" };
+  const SE_AC = window.AudioContext || window.webkitAudioContext;
+  let seCtx = null;
+  const seBuf = {}, seTag = {};
+  // iPhone の消音スイッチに従い、ほかのアプリの音楽を止めない
+  try { if (navigator.audioSession) navigator.audioSession.type = "ambient"; } catch (e) {}
+  function seInit() {
+    if (seCtx || !SE_AC) return;
+    try { seCtx = new SE_AC(); } catch (e) { seCtx = null; return; }
+    for (const [k, url] of Object.entries(SE_FILES))
+      fetch(url).then(r => r.arrayBuffer()).then(a => new Promise((ok, ng) => seCtx.decodeAudioData(a, ok, ng))).then(b => { seBuf[k] = b; }).catch(() => {});
+  }
+  // iPhone では、画面に触れたときでないと音を出す準備ができない
+  const seUnlock = () => { seInit(); if (seCtx && seCtx.state === "suspended") seCtx.resume().catch(() => {}); };
+  window.addEventListener("pointerdown", seUnlock, true);
+  window.addEventListener("touchend", seUnlock, true);
+  function playSE(k) {
+    if (S.settings && S.settings.seOff) return;
+    seUnlock();
+    if (seCtx && seBuf[k]) { const src = seCtx.createBufferSource(); src.buffer = seBuf[k]; src.connect(seCtx.destination); src.start(0); return; }
+    try { const a = seTag[k] || (seTag[k] = new Audio(SE_FILES[k])); a.currentTime = 0; const p = a.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+  }
+  function finishPresent() {
+    const it = q.it, st = stOf(it);
+    st.stage = 1; st.presentQ = S.qn; touch(st, false);
+    save(); nextQuestion();
+  }
+  function answerChoice(o) {
+    if (!q || q.answered) return;
+    if (q.drill) return answerDrill(o);
+    const it = q.it, st = stOf(it), ok = o === it;
+    touch(st);
+    if (ok) { st.ok1 += 1; if (st.ok1 >= cfg.choiceToInput && st.stage < 3) { st.stage = 3; toast(`段階が上がった　<b>${esc(it.name)}</b>：次からは名前を入力`, "", 500); } else if (st.stage === 1) st.stage = 1; }
+    else { st.ok1 = 0; } // 4択で外したら、正解の数をやり直す（「新しい〇〇」の提示は最初の1回だけなので、段階0には戻さない）
+    save();
+    q.answered = true; q.picked = o; q.ok = ok;
+    playSE(ok ? "ok" : "ng");
+    q.home = it.kind === "road" ? frameOf([...framePts(it), ...(ok ? [] : framePts(o))], 1500) : frameOf(q.opts.flatMap(framePts), 1500);
+    animateView(q.home, 600);
+    render(); updateUI();
+  }
+  function answerDrill(o) {
+    const it = q.it, st = S.it[it.id] || freshSt(), ok = o === it, ms = Date.now() - (q.t0 || Date.now());
+    // ドリルは段階を変えない（2026-12-08 開発者の判断。前は正解で段階が上がり、通常の出題で紹介を飛ばして入力になっていた）
+    st.lastQ = S.qn; S.qn += 1; S.answers += 1; S.days[today()] = (S.days[today()] || 0) + 1; session.n += 1;
+    if (!S.it[it.id] || S.it[it.id].stage == null) delete S.it[it.id]; // 見たことにしない
+    session.ms += ms; if (ok) session.ok += 1;
+    save();
+    q.answered = true; q.picked = o; q.ok = ok;
+    playSE(ok ? "ok" : "ng");
+    // 正解でも外しても、次へは手で（2026-12-08 開発者の希望。前は正解なら 0.2秒で自動で次へ）
+    if (ok) { render(); updateUI(); return; }
+    // 外したとき：正解の駅とそのまわりを映す
+    q.home = frameOf(framePts(it), 2600);
+    animateView(q.home, 500);
+    render(); updateUI();
+  }
+  // ---------- 演習：住所即答（2026-12-10） ----------
+  //   住所（町名 → 丁目 → 番）を見て、その場所を地図に置く。1問 C.ex.sec 秒・C.ex.len 問。覚えた・見たには数えない（別の技能）
+  //   正解：町名・丁目は、その範囲の中に置けたら。番は、置いた所に一番近い番の点が、その番のものなら（丁目の中だけ）。外れたら範囲までのずれを出す
+  //   データ（data/addr.js）は大きいので、演習を開いたときに読み込む
+  let ADDR = null, addrLoading = false;
+  const EX_LV = [{ id: 1, label: "町名", ex: "広尾" }, { id: 2, label: "丁目", ex: "広尾4丁目" }, { id: 3, label: "番", ex: "広尾4丁目1番" }];
+  function loadAddr(cb) {
+    if (ADDR) return cb && cb();
+    if (!window.TOKYO_ADDR) {
+      if (addrLoading) return; addrLoading = true;
+      const sc = document.createElement("script"), v = (document.querySelector('script[src*="game.js"]').getAttribute("src").match(/\?v=[^"&]*/) || [""])[0];
+      sc.src = "data/addr.js" + v;
+      sc.onload = () => { addrLoading = false; loadAddr(cb); };
+      sc.onerror = () => { addrLoading = false; toast("住所のデータを読み込めませんでした", "", 0); };
+      document.head.appendChild(sc); return;
+    }
+    const D = window.TOKYO_ADDR, towns = [];
+    const unflat = f => { const out = []; let x = 0, y = 0; for (let i = 0; i < f.length; i += 2) { x += f[i]; y += f[i + 1]; out.push([x, y]); } return out; };
+    for (const [ci, name, chs] of D.towns) {
+      const t = { city: D.cities[ci], name, ch: [] };
+      for (const e of chs) {
+        const rings = e.p.map(unflat);
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const r of rings) for (const [x, y] of r) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        const ban = (e.b || []).map(a => ({ no: a[0], pts: unflat(a.slice(1)) }));
+        const big = rings.reduce((p, r) => r.length > p.length ? r : p, rings[0]);
+        // 名前を出す位置：番の点があれば範囲の中心に近い点、なければ一番大きい輪の頂点の平均
+        let c = [big.reduce((s, p) => s + p[0], 0) / big.length, big.reduce((s, p) => s + p[1], 0) / big.length];
+        if (ban.length) { const m = [(x0 + x1) / 2, (y0 + y1) / 2]; let bd = Infinity; for (const b of ban) for (const p of b.pts) { const d = Math.hypot(p[0] - m[0], p[1] - m[1]); if (d < bd) { bd = d; c = p; } } }
+        t.ch.push({ town: t, c: e.c, rings, bb: [x0, y0, x1, y1], ban, cxy: c, d: rings.map(r => "M" + r.map(p => p[0] + " " + p[1]).join("L") + "Z").join("") });
+      }
+      towns.push(t);
+    }
+    ADDR = { towns, cities: D.cities, chomes: towns.flatMap(t => t.ch) };
+    cb && cb();
+  }
+  const zen = n => String(n);
+  const chName = ch => ch.c ? `${ch.town.name}${zen(ch.c)}丁目` : ch.town.name;
+  const inRings = (p, rings) => { let c = false; for (const r of rings) for (let i = 0, j = r.length - 1; i < r.length; j = i++) { const [x1, y1] = r[j], [x2, y2] = r[i]; if ((y1 > p[1]) !== (y2 > p[1]) && p[0] < (x2 - x1) * (p[1] - y1) / (y2 - y1) + x1) c = !c; } return c; };
+  const inCh = (p, ch) => p[0] >= ch.bb[0] && p[0] <= ch.bb[2] && p[1] >= ch.bb[1] && p[1] <= ch.bb[3] && inRings(p, ch.rings);
+  // 範囲の縁でいちばん近い点
+  function nearEdge(p, chs) {
+    let best = null, bd = Infinity;
+    for (const ch of chs) for (const r of ch.rings) for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+      const a = r[j], b = r[i], dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy;
+      const u = L2 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L2)) : 0;
+      const x = a[0] + u * dx, y = a[1] + u * dy, d = Math.hypot(p[0] - x, p[1] - y);
+      if (d < bd) { bd = d; best = [x, y]; }
+    }
+    return { xy: best, d: bd };
+  }
+  const chAt = p => ADDR.chomes.find(ch => inCh(p, ch)) || null;
+  function nearBan(p, ch) {
+    let best = null, bd = Infinity;
+    for (const b of ch.ban) for (const q2 of b.pts) { const d = Math.hypot(q2[0] - p[0], q2[1] - p[1]); if (d < bd) { bd = d; best = { b, xy: q2, d }; } }
+    return best;
+  }
+  const exAreaLabel = a => a === "all" ? "全域" : a;
+  const exKey = (lv, area) => lv + "|" + area;
+  // 出題の候補（区で絞る）。番は住居表示を実施している丁目だけ
+  function exPool(lv, area) {
+    const ts = ADDR.towns.filter(t => area === "all" || t.city === area);
+    if (lv === 1) return ts.map(t => ({ t }));
+    const chs = ts.flatMap(t => t.ch);
+    if (lv === 2) return chs.map(ch => ({ ch }));
+    return chs.flatMap(ch => ch.ban.map(b => ({ ch, b })));
+  }
+  function exQuestion() {
+    const { lv, area } = session.unit;
+    const pool = exPool(lv, area), used = session.used || (session.used = new Set());
+    const keyOf = o => o.t ? o.t.city + o.t.name : o.b ? chName(o.ch) + o.ch.town.city + "|" + o.b.no : o.ch.town.city + chName(o.ch);
+    let o = null;
+    for (let k = 0; k < 50 && !o; k++) { const c = pick(pool); if (!used.has(keyOf(c))) o = c; }
+    if (!o) o = pick(pool);
+    used.add(keyOf(o));
+    const t = o.t || o.ch.town, chs = o.t ? o.t.ch : [o.ch];
+    const name = o.t ? t.name : o.b ? `${chName(o.ch)}${o.b.no}番` : chName(o.ch);
+    const cxy = o.b ? o.b.pts[0] : chs[0].cxy;
+    return { kind: "addr", lv, it: { id: "addr:" + keyOf(o), kind: "addr", name, xy: cxy }, city: t.city, chs, ban: o.b || null, tgt: o, sec: C.ex.sec };
+  }
+  function exHome() {
+    const { area } = session.unit;
+    if (area === "all") return fitAll();
+    const pts = [];
+    for (const t of ADDR.towns) if (t.city === area) for (const ch of t.ch) pts.push([ch.bb[0], ch.bb[1]], [ch.bb[2], ch.bb[3]]);
+    return frameOf(pts, 3000);
+  }
+  let exTimer = null;
+  function startEx(lv, area) {
+    loadAddr(() => {
+      S.lastEx = { lv, area }; save();
+      startSession("ex", { lv, area, full: `住所即答（${EX_LV[lv - 1].label}・${exAreaLabel(area)}）` });
+    });
+  }
+  function startExQuestion() {
+    const qq = exQuestion();
+    q = qq; pin = null; mode = "play"; lastId = q.it.id;
+    q.home = exHome(); q.t0 = q.start = Date.now();
+    animateView(q.home, 500);
+    render(); updateUI();
+    clearInterval(exTimer);
+    exTimer = setInterval(() => {
+      if (!q || q.kind !== "addr" || q.answered || mode !== "play") { clearInterval(exTimer); return; }
+      const left = q.sec - (Date.now() - q.start) / 1000;
+      const bar = document.querySelector(".timer i"); if (bar) bar.style.width = Math.max(0, 100 * left / q.sec) + "%";
+      if (left <= 0) { clearInterval(exTimer); answerAddr(true); }
+    }, 100);
+  }
+  function answerAddr(timeout) {
+    if (!q || q.answered) return;
+    if (!timeout && !pin) return;
+    clearInterval(exTimer);
+    const ms = Date.now() - q.start, p = timeout ? null : pin;
+    let ok = false, d = null, near = null, dir = "", land = null, landBan = null;
+    if (p) {
+      land = chAt(p);
+      if (q.ban) {
+        const ch = q.chs[0];
+        if (land === ch) { landBan = nearBan(p, ch); ok = !!landBan && landBan.b === q.ban; }
+        if (!ok) { let bd = Infinity; for (const x of q.ban.pts) { const dd = Math.hypot(x[0] - p[0], x[1] - p[1]); if (dd < bd) { bd = dd; near = x; } } d = bd; }
+      } else {
+        ok = q.chs.some(ch => inCh(p, ch));
+        if (!ok) { const e = nearEdge(p, q.chs); d = e.d; near = e.xy; }
+      }
+      if (near) dir = dirOf(p[0] - near[0], p[1] - near[1]);
+      if (land && land.ban.length && !landBan) landBan = nearBan(p, land);
+    }
+    session.n += 1; session.ms += ms; if (ok) session.ok += 1; else if (d != null) session.dsum = (session.dsum || 0) + d;
+    S.answers += 1; S.days[today()] = (S.days[today()] || 0) + 1; save();
+    q.answered = true; q.ok = ok; q.result = { tap: p, d, near, dir, land, landBan, ms, timeout: !!timeout };
+    pin = null;
+    playSE(ok ? "ok" : "ng");
+    const pts = [];
+    for (const ch of q.chs) pts.push([ch.bb[0], ch.bb[1]], [ch.bb[2], ch.bb[3]]);
+    if (p) pts.push(p);
+    q.home = frameOf(pts, q.ban ? 400 : 900);
+    animateView(q.home, 600);
+    render(); updateUI();
+  }
+  function exUI() {
+    const lvl = EX_LV[q.lv - 1].label;
+    const addr = `${esc(q.city)} <span class="big">${esc(q.it.name)}</span>`;
+    if (!q.answered) {
+      top.innerHTML = `<span class="tag">住所即答・${esc(lvl)}</span><div class="pname">${addr}</div>`;
+      sub.innerHTML = q.ban ? "その番の場所をタップして「ここに置く」" : `その${q.lv === 1 ? "町" : "丁目"}の中をタップして「ここに置く」`;
+      const tb = document.createElement("div"); tb.className = "timer"; tb.innerHTML = `<i style="width:${Math.max(0, 100 - 100 * (Date.now() - q.start) / 1000 / q.sec)}%"></i>`; bar.appendChild(tb);
+      bar.appendChild(btn("ここに置く", "primary", () => answerAddr(false), !pin));
+      bar.appendChild(menuRow());
+      return;
+    }
+    const r = q.result;
+    top.innerHTML = (r.timeout ? `<span class="miss">時間切れ</span>` : q.ok ? `<span class="good">正解</span>` : `<span class="miss">ちがう</span>`) + `　${esc(q.city)} ${esc(q.it.name)}`;
+    const lines = [];
+    if (r.tap) {
+      if (!q.ok && r.d != null) lines.push(r.d < 1 ? "範囲の境目" : `${q.ban ? "その番" : "範囲"}から${r.dir}に ${fmt(r.d)} ずれた`);
+      const landTxt = r.land ? `${r.land.town.city !== q.city ? esc(r.land.town.city) + " " : ""}${esc(chName(r.land))}${r.landBan ? " " + r.landBan.b.no + "番" : ""}` : "範囲の外（23区・武蔵野市・三鷹市の外か、海・川など）";
+      lines.push(`置いた所：${landTxt}`);
+    }
+    lines.push(`${fmtSec(r.ms)}`);
+    sub.innerHTML = lines.join("<br>");
+    bar.appendChild(row(btn("次へ", "primary next", nextQuestion)));
+    bar.appendChild(menuRow());
+  }
+  // 地図に描く（render から）
+  function drawAddr(label) {
+    if (!q || q.kind !== "addr") return;
+    const r = q.result;
+    if (!q.answered) {
+      if (pin) {
+        O("pinring", pin[0], pin[1], OVM, "circle", { cx: 0, cy: 0, r: 15, class: "pin-ring" });
+        O("pin", pin[0], pin[1], OVM, "circle", { cx: 0, cy: 0, r: 7, class: "pin" }, undefined, { obst: 8 });
+      }
+      return;
+    }
+    // 置いた所の丁目（正解の範囲と別のとき）：点線の枠と名前
+    if (r.land && !q.chs.includes(r.land)) {
+      E("ad:land", "path", { d: r.land.d, class: "addr-land" }, G.hl);
+      label("adl:land", r.land.cxy[0], r.land.cxy[1], chName(r.land), "miss", 12, { anchor: "middle", dy: 4, prio: 2 });
+    }
+    // 正解の範囲（町名なら丁目ごとに番号も）
+    q.chs.forEach((ch, i) => {
+      E("ad:" + i, "path", { d: ch.d, class: "addr-area" + (q.ban ? " sub" : "") }, G.hl);
+      if (!q.ban) label("adl:" + i, ch.cxy[0], ch.cxy[1], q.lv === 1 && ch.c ? ch.c + "丁目" : chName(ch), "good", q.lv === 1 ? 12 : 14, { anchor: "middle", dy: 4, prio: q.lv === 1 ? 2 : 0 });
+    });
+    // 番：その丁目の番の位置を番号で（正解の番は大きく）
+    if (q.ban) {
+      const ch = q.chs[0];
+      for (const b of ch.ban) {
+        const me = b === q.ban;
+        b.pts.forEach((p2, k) => {
+          if (me) O(`ab:${b.no}:${k}`, p2[0], p2[1], OVM, "circle", { cx: 0, cy: 0, r: 7, class: "addr-ban" }, undefined, { obst: 7 });
+          label(`abl:${b.no}:${k}`, p2[0], p2[1], me ? b.no + "番" : String(b.no), me ? "good" : "faint", me ? 14 : 11, { anchor: "middle", dy: me ? -10 : 4, prio: me ? 0 : 5, maxM: me ? Infinity : 4 });
+        });
+      }
+    }
+    if (r.tap) {
+      if (r.near) E("err", "line", { x1: r.tap[0], y1: r.tap[1], x2: r.near[0], y2: r.near[1], class: "err" }, G.marks);
+      O("g:ans", r.tap[0], r.tap[1], OVM, "circle", { cx: 0, cy: 0, r: 6, class: "pin" }, undefined, { obst: 7 });
+      if (r.near && r.d >= 1) label("gd:ans", (r.tap[0] + r.near[0]) / 2, (r.tap[1] + r.near[1]) / 2, fmt(r.d), "dist miss", 14, { anchor: "middle", dy: 18, prio: 0 });
+    }
+  }
+  // ---------- 演習：経路選択（2026-12-10） ----------
+  //   目的地（駅・交差点・施設）に向かって車が走り、交差点の手前で止まる。どちらへ曲がるかを選ぶ（1問＝交差点3つ・C.route.len 問）
+  //   正解：その道から目的地までの距離（一方通行と、地図データにある右折禁止などの規制を守った最短）がいちばん短いもの。
+  //     ほぼ同じ距離（C.route.tieM 以内）も正解。規制のデータがない交差点は、2番目に短い道も C.route.lenientM 以内の遠回りなら正解
+  //     （データにない右折禁止で、正しい道を×にしないため）
+  //   外したら、選んだ道をそのまま走る。余計にかかった距離を足していく（LIFE はなし）。外した交差点は、あとの問題でもう一度出やすくする
+  //   道路網（data/route.js）は大きいので、演習を開いたときに読み込む
+  let RT = null, rtLoading = false;
+  function loadRoute(cb) {
+    if (RT) return cb && cb();
+    if (!window.TOKYO_ROUTE) {
+      if (rtLoading) return; rtLoading = true;
+      const sc = document.createElement("script"), v = (document.querySelector('script[src*="game.js"]').getAttribute("src").match(/\?v=[^"&]*/) || [""])[0];
+      sc.src = "data/route.js" + v;
+      sc.onload = () => { rtLoading = false; loadRoute(cb); };
+      sc.onerror = () => { rtLoading = false; toast("道路のデータを読み込めませんでした", "", 0); };
+      document.head.appendChild(sc); return;
+    }
+    const D = window.TOKYO_ROUTE, NN = D.nodes.length / 2;
+    const xy = i => [D.nodes[2 * i], D.nodes[2 * i + 1]];
+    const E2 = [], outE = Array.from({ length: NN }, () => []), inE = Array.from({ length: NN }, () => []);
+    D.segs.forEach((s, si) => {
+      const [a, b, w, o, len] = s, pts = [xy(a)];
+      let x = pts[0][0], y = pts[0][1];
+      for (let i = 5; i < s.length; i += 2) { x += s[i]; y += s[i + 1]; pts.push([x, y]); }
+      pts.push(xy(b));
+      const add = (f, t, p) => { const e = { id: E2.length, seg: si, from: f, to: t, w, len, pts: p }; E2.push(e); outE[f].push(e); inE[t].push(e); };
+      if (o >= 0) add(a, b, pts);
+      if (o <= 0) add(b, a, pts.slice().reverse());
+    });
+    const cid = new Int32Array(NN).map((_, i) => -1 - i);
+    D.clusters.forEach((m, k) => m.forEach(n => { cid[n] = k; }));
+    const restr = new Map();
+    for (const [v, f, t, k] of D.restr) { if (!restr.has(v)) restr.set(v, []); restr.get(v).push({ f, t, k }); }
+    const unsure = new Set(D.unsure);
+    const members = c => c >= 0 ? D.clusters[c] : [-1 - c];
+    RT = { E: E2, outE, inE, xy, cid, restr, unsure, members, ways: D.ways, NN, ver: D.segs.length + ":" + NN };
+    cb && cb();
+  }
+  // 曲がってよいか（同じ区間の折り返しはしない。規制：入る道 → 出る道）
+  function rtAllowed(e1, e2) {
+    if (e1.seg === e2.seg) return false;
+    const rs = RT.restr.get(e1.to);
+    if (rs) for (const r of rs) if (r.f === e1.w) { if (r.k === 0 && r.t === e2.w) return false; if (r.k === 1 && r.t !== e2.w) return false; }
+    return true;
+  }
+  // 目的地までの距離（各道の終わりから）：目的地から逆にたどる
+  function rtDist(dest) {
+    const dist = new Float64Array(RT.E.length).fill(Infinity), heap = [];
+    const push = (d, e) => { heap.push([d, e]); let i = heap.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+    const pop = () => { const top = heap[0], last = heap.pop(); if (heap.length) { heap[0] = last; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < heap.length && heap[l][0] < heap[m][0]) m = l; if (r < heap.length && heap[r][0] < heap[m][0]) m = r; if (m === i) break; [heap[m], heap[i]] = [heap[i], heap[m]]; i = m; } } return top; };
+    for (const e of RT.inE[dest]) { dist[e.id] = 0; push(0, e.id); }
+    while (heap.length) {
+      const [d, id] = pop(); if (d > dist[id]) continue;
+      const e = RT.E[id], nd = d + e.len;
+      for (const p of RT.inE[e.from]) if (nd < dist[p.id] && rtAllowed(p, e)) { dist[p.id] = nd; push(nd, p.id); }
+    }
+    return dist;
+  }
+  const angOf = (a, b) => Math.atan2(-(b[1] - a[1]), b[0] - a[0]);
+  // 線の始まりから m メートル先の点
+  function along(pts, m) { let acc = 0; for (let i = 1; i < pts.length; i++) { const L2 = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); if (acc + L2 >= m) { const u = (m - acc) / (L2 || 1); return [pts[i - 1][0] + u * (pts[i][0] - pts[i - 1][0]), pts[i - 1][1] + u * (pts[i][1] - pts[i - 1][1])]; } acc += L2; } return pts[pts.length - 1]; }
+  const tailPt = (pts, m) => along(pts.slice().reverse(), m);
+  // 交差点（まとめた点の束）に e で入ったときの出口。束の中は規制を守ってたどる
+  function rtExits(e, dist) {
+    const c = RT.cid[e.to], inC = n => RT.cid[n] === c;
+    const best = new Map(), seen = new Map(), st = [[e, 0, []]];
+    while (st.length) {
+      const [cur, d, path] = st.pop();
+      for (const x of RT.outE[cur.to]) {
+        if (!rtAllowed(cur, x)) continue;
+        if (inC(x.to) && x.len <= 120) { const k = x.id, nd = d + x.len; if ((seen.get(k) ?? Infinity) <= nd || path.length > 6) continue; seen.set(k, nd); st.push([x, nd, [...path, x]]); continue; }
+        const cost = d + x.len + dist[x.id];
+        if (!best.has(x.id) || best.get(x.id).inner > d) best.set(x.id, { x, inner: d, path: [...path, x], cost });
+      }
+    }
+    const a0 = angOf(tailPt(e.pts, 30), e.pts[e.pts.length - 1]);
+    const opts = [];
+    for (const o of best.values()) {
+      const x = o.x; let r = (angOf(x.pts[0], along(x.pts, 30)) - a0) * 180 / Math.PI;
+      while (r > 180) r -= 360; while (r <= -180) r += 360;
+      o.turn = r; o.uturn = Math.abs(r) > 155;
+      opts.push(o);
+    }
+    const real = opts.filter(o => !o.uturn && isFinite(o.cost));
+    return real.length ? real : opts.filter(o => isFinite(o.cost));
+  }
+  const turnLabel = r => Math.abs(r) < 25 ? "直進" : Math.abs(r) < 65 ? (r > 0 ? "斜め左" : "斜め右") : (r > 0 ? "左折" : "右折");
+  const rtHasData = c => { const ms = RT.members(c); return ms.some(n => RT.restr.has(n)) && !ms.some(n => RT.unsure.has(n)); };
+  function rtJudge(e, opts) {
+    const s = opts.slice().sort((a, b) => a.cost - b.cost), best = s[0].cost, data = rtHasData(RT.cid[e.to]);
+    for (const o of opts) o.ok = o.cost - best <= C.route.tieM;
+    if (!data && s[1] && !s[1].ok && s[1].cost - best <= C.route.lenientM) s[1].ok = s[1].lenient = true;
+    // 同じ向きの名前が重なったら番号を付ける
+    const cnt = {}; for (const o of opts) { o.label = turnLabel(o.turn); cnt[o.label] = (cnt[o.label] || 0) + 1; }
+    opts.sort((a, b) => b.turn - a.turn);
+    const k = {}; for (const o of opts) if (cnt[o.label] > 1) { k[o.label] = (k[o.label] || 0) + 1; o.label += "（" + "①②③④"[k[o.label] - 1] + "）"; }
+    return { best, data };
+  }
+  // 次に止まる交差点まで走る（曲がる所のない交差点は、そのまま進む）。戻り値：走った道の列と、止まった交差点
+  function rtRun(e, dist, dest) {
+    const path = [e]; let cur = e, total = 0;
+    for (let guard = 0; guard < 60; guard++) {
+      if (RT.cid[cur.to] === RT.cid[dest] || cur.to === dest) return { path, arrived: true };
+      const opts = rtExits(cur, dist);
+      if (!opts.length) return { path, arrived: false, stuck: true };
+      if (opts.length >= 2) return { path, stop: cur, opts };
+      for (const x of opts[0].path) path.push(x);
+      cur = opts[0].path[opts[0].path.length - 1]; total += cur.len;
+      if (total > 8000) return { path, stop: cur, opts: rtExits(cur, dist) };
+    }
+    return { path, arrived: false, stuck: true };
+  }
+  // 最短の道順（e の終わりから目的地まで）
+  function rtBestPath(e, dist, dest) {
+    const out = []; let cur = e;
+    for (let g = 0; g < 400 && cur.to !== dest && dist[cur.id] > 0; g++) {
+      let nx = null, nb = Infinity;
+      for (const x of RT.outE[cur.to]) if (rtAllowed(cur, x) && x.len + dist[x.id] < nb) { nb = x.len + dist[x.id]; nx = x; }
+      if (!nx) break; out.push(nx); cur = nx;
+    }
+    return out;
+  }
+  const rtTargets = area => ITEMS.filter(it => (it.kind === "station" || it.kind === "x" || it.kind === "facility") && usable(it) && (area === "all" || WARD.get(it) === area));
+  function rtNearestNode(p) {
+    let best = -1, bd = Infinity;
+    for (let i = 0; i < RT.NN; i++) { const q2 = RT.xy(i), d = Math.hypot(q2[0] - p[0], q2[1] - p[1]); if (d < bd) { bd = d; best = i; } }
+    return { n: best, d: bd };
+  }
+  // 問題を作る：目的地を選び、そこまでの距離が段階に合う道のうち、次の交差点で曲がる道を選べるものを出発点にする
+  function rtQuestion() {
+    const { area } = session.unit, i = session.n, ladder = C.route.ladder, want = ladder[Math.min(i, ladder.length - 1)];
+    const lo = want * 0.7, hi = want * 1.3, targets = rtTargets(area);
+    S.rtMiss = (S.rtMiss || []).filter(m => m.v === RT.ver);
+    for (let tries = 0; tries < 30; tries++) {
+      const it = pick(targets); if (!it) break;
+      const nn = rtNearestNode(it.xy); if (nn.d > 250) continue;
+      const dist = rtDist(nn.n);
+      let cands = null;
+      // 前に外した交差点（4割ほど）
+      if (S.rtMiss.length && Math.random() < 0.4) cands = S.rtMiss.map(m => RT.E[m.e]).filter(e => e && dist[e.id] > 400 && dist[e.id] < hi * 2);
+      if (!cands || !cands.length) cands = RT.E.filter(e => dist[e.id] >= lo && dist[e.id] <= hi && e.len >= 60);
+      for (let k = 0; k < 40 && cands.length; k++) {
+        const e = pick(cands), opts = rtExits(e, dist);
+        if (opts.length < 2) continue;
+        const s = opts.map(o => o.cost).sort((a, b) => a - b);
+        if (s[1] - s[0] < 60) continue; // どれでもほぼ同じ距離の交差点は出さない
+        return { kind: "route", it: { id: "rt:" + e.id + ":" + it.id, kind: "route", name: it.name, xy: RT.xy(nn.n) }, dest: nn.n, target: it, dist, start: e, cur: e, step: 0, steps: C.route.steps, picks: [], extra: 0, ok: 0, trail: [e], startCost: dist[e.id], phase: "drive" };
+      }
+    }
+    return null;
+  }
+  function rtHome(qq, p) { return frameOf([p], C.route.viewM); }
+  let rtAnim = null;
+  // 車を道の列に沿って動かす（描き直さず、車と走った線だけ動かす）
+  function rtDrive(edges, done) {
+    const pts = [];
+    for (const e of edges) for (const p of e.pts) { const l = pts[pts.length - 1]; if (!l || l[0] !== p[0] || l[1] !== p[1]) pts.push(p); }
+    let total = 0; const cum = [0];
+    for (let i = 1; i < pts.length; i++) { total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); cum.push(total); }
+    const stopAt = Math.max(0, total - 25); // 交差点の手前で止まる
+    // 今の車の位置から走りだす（最初の道の上で、いちばん近い所）
+    let m0 = 0;
+    if (q.car) { let bd = Infinity; const lim = edges[0].len + 5; for (let i = 1; i < pts.length && cum[i - 1] <= lim; i++) { const a = pts[i - 1], b = pts[i], dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy, u = L2 ? Math.max(0, Math.min(1, ((q.car[0] - a[0]) * dx + (q.car[1] - a[1]) * dy) / L2)) : 0, d = Math.hypot(a[0] + u * dx - q.car[0], a[1] + u * dy - q.car[1]); if (d < bd) { bd = d; m0 = cum[i - 1] + u * Math.sqrt(L2); } } }
+    m0 = Math.min(m0, stopAt);
+    const dur = Math.min(2600, Math.max(500, (stopAt - m0) / C.route.speed * 1000));
+    const q0 = q, t0 = performance.now();
+    animateView(rtHome(q, along(pts, stopAt)), dur);
+    cancelAnimationFrame(rtAnim);
+    const step = now => {
+      if (q !== q0) return;
+      const u = Math.min(1, (now - t0) / dur), m = m0 + ease(u) * (stopAt - m0);
+      q.car = along(pts, m); let j = 1; while (j < cum.length - 1 && cum[j] < m) j++;
+      q.carAng = angOf(pts[j - 1], pts[j]);
+      { let j0 = 1; while (j0 < cum.length - 1 && cum[j0] < m0) j0++; q.drivePts = [along(pts, m0), ...pts.slice(j0, j), q.car]; }
+      rtPaint();
+      if (u < 1) rtAnim = requestAnimationFrame(step); else done();
+    };
+    rtAnim = requestAnimationFrame(step);
+  }
+  // 車と走った線（毎コマ）
+  function rtPaint() {
+    if (!q || q.kind !== "route") return;
+    const trailPts = [...(q.donePts || []), ...(q.drivePts || [])];
+    const tr = reg.get("rt:trail"); if (tr && trailPts.length) tr.setAttribute("points", trailPts.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "));
+    const car = reg.get("rt:car");
+    if (car && q.car) car.setAttribute("transform", `translate(${q.car[0]} ${q.car[1]}) rotate(${-(q.carAng || 0) * 180 / Math.PI}) scale(${view.mpp})`);
+  }
+  function startRoute(area, hint) {
+    loadRoute(() => {
+      S.lastRt = { area }; save();
+      startSession("route", { area, hint, full: `経路選択（${exAreaLabel(area)}）` });
+    });
+  }
+  function startRouteQuestion() {
+    const qq = rtQuestion();
+    if (!qq) { toast("この範囲では問題を作れませんでした", "", 0); mode = "sessionend"; q = null; render(); updateUI(); return; }
+    q = qq; pin = null; mode = "play"; lastId = q.it.id; q.t0 = Date.now();
+    const e = q.start;
+    q.car = along(e.pts, 0); q.carAng = angOf(e.pts[0], e.pts[1]); q.donePts = []; q.drivePts = [];
+    q.home = rtHome(q, q.car); view.cx = q.home.cx; view.cy = q.home.cy; view.mpp = q.home.mpp; applyView();
+    render(); updateUI();
+    rtAdvance([e]);
+  }
+  // 走って、次の交差点で止まる
+  function rtAdvance(edges) {
+    q.phase = "drive"; updateUI();
+    const last = edges[edges.length - 1], run = rtRun(last, q.dist, q.dest), all = [...edges, ...run.path.slice(1)];
+    q.trail.push(...all.slice(1));
+    rtDrive(all, () => {
+      q.donePts = [...(q.donePts || []), ...(q.drivePts || [])]; q.drivePts = [];
+      if (run.stop && q.step < q.steps) {
+        q.cur = run.stop; q.opts = run.opts; q.judge = rtJudge(run.stop, run.opts); q.phase = "choose";
+        q.home = rtHome(q, q.car);
+        render(); updateUI();
+      } else rtFinish(run.arrived);
+    });
+  }
+  function rtPick(o) {
+    if (!q || q.kind !== "route" || q.phase !== "choose") return;
+    const best = q.judge.best, extra = Math.max(0, o.cost - best);
+    q.step += 1; session.steps = (session.steps || 0) + 1;
+    if (o.ok) { q.ok += 1; session.ok += 1; S.rtMiss = (S.rtMiss || []).filter(m => m.e !== q.cur.id); }
+    else { q.extra += extra; session.extra = (session.extra || 0) + extra; S.rtMiss = [{ e: q.cur.id, v: RT.ver }, ...(S.rtMiss || []).filter(m => m.e !== q.cur.id)].slice(0, 60); }
+    const bestO = q.opts.slice().sort((a, b) => a.cost - b.cost)[0];
+    q.picks.push({ at: q.cur.to, label: o.label, ok: o.ok, extra: o.ok ? 0 : extra, bestLabel: bestO.label, lenient: !!o.lenient, data: q.judge.data, name: RT.ways[o.x.w][0] });
+    q.last = q.picks[q.picks.length - 1];
+    playSE(o.ok ? "ok" : "ng");
+    save();
+    q.opts = null; q.phase = "drive";
+    render();
+    rtAdvance([q.cur, ...o.path]);
+  }
+  function rtFinish(arrived) {
+    q.phase = "done"; q.answered = true; q.arrived = !!arrived;
+    session.n += 1; S.answers += 1; S.days[today()] = (S.days[today()] || 0) + 1; save();
+    // 出発点からの最短の道順と、走った道
+    q.bestPath = [q.start, ...rtBestPath(q.start, q.dist, q.dest)];
+    const pts = [...q.bestPath.flatMap(e => e.pts), ...(q.donePts || []), RT.xy(q.dest)];
+    q.home = frameOf(pts, 800); animateView(q.home, 700);
+    render(); updateUI();
+  }
+  function rtUI() {
+    const dest = `${esc(q.target.name)}${esc(stLabel(q.target))}`;
+    const hint = session.unit.hint && q.car ? (() => { const p = RT.xy(q.dest), dx = p[0] - q.car[0], dy = p[1] - q.car[1]; return `（${dirOf(dx, dy)} 約${fmt(Math.hypot(dx, dy))}）`; })() : "";
+    top.innerHTML = `<span class="tag">経路選択</span><div class="pname">目的地 <span class="big">${dest}</span></div>`;
+    const lastTxt = q.last ? (q.last.ok ? `<span class="good">○ ${esc(q.last.label)}</span>${q.last.lenient ? "（2番目に短い道。規制データのない交差点なので正解扱い）" : ""}` : `<span class="miss">× ${esc(q.last.label)}</span>　遠回り +${fmt(q.last.extra)}（最短は${esc(q.last.bestLabel)}）`) : "";
+    if (q.phase === "done") {
+      top.innerHTML = `<span class="tag">経路選択</span><div class="pname">${q.ok === q.picks.length ? `<span class="good">全問正解</span>` : `<span class="big">${q.ok}</span> / ${q.picks.length} 正解`}</div>`;
+      sub.innerHTML = `目的地 ${dest}${q.extra ? `　余計な距離 <b>+${fmt(q.extra)}</b>` : ""}<br>${lastTxt}<br><span class="small">緑の点線：出発点からの最短の道順（${fmt(q.startCost + q.start.len)}）</span>`;
+      bar.appendChild(row(btn("次へ", "primary next", nextQuestion)));
+      bar.appendChild(menuRow());
+      return;
+    }
+    if (q.phase === "drive") {
+      sub.innerHTML = lastTxt || `交差点 ${q.step + 1} / ${q.steps}　走行中…`;
+      const box = document.createElement("div"); box.className = "choices rt-choices"; box.innerHTML = `<p class="small">走行中…</p>`; bar.appendChild(box);
+      bar.appendChild(menuRow());
+      return;
+    }
+    sub.innerHTML = `${lastTxt ? lastTxt + "<br>" : ""}交差点 ${q.step + 1} / ${q.steps}　どちらへ？${hint}`;
+    const box = document.createElement("div"); box.className = "choices rt-choices";
+    q.opts.forEach((o, i) => {
+      const nm = RT.ways[o.x.w][0];
+      const b = btn(`<svg class="rt-arrow" viewBox="-12 -12 24 24"><g transform="rotate(${-o.turn})"><path d="M0 10 L0 -6 M-5 -1 L0 -7 L5 -1" /></g></svg><b class="rt-num">${i + 1}</b><span>${esc(o.label)}${nm ? `<small>${esc(nm)}</small>` : ""}</span>`, "rt-opt", () => rtPick(o));
+      box.appendChild(b);
+    });
+    bar.appendChild(box);
+    bar.appendChild(menuRow());
+  }
+  function drawRoute(label) {
+    if (!q || q.kind !== "route") return;
+    const done = q.phase === "done";
+    if (done && q.bestPath) {
+      const pts = q.bestPath.flatMap(e => e.pts);
+      E("rt:best", "polyline", { points: pts.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "), class: "rt-best" }, G.hl);
+    }
+    E("rt:trail", "polyline", { points: "", class: "rt-trail" }, G.hl);
+    if (session.unit.hint || done) {
+      const p = RT.xy(q.dest);
+      O("rt:dest", p[0], p[1], OVM, "circle", { cx: 0, cy: 0, r: 8, class: "rt-dest" }, undefined, { obst: 8 });
+      label("rt:destl", p[0], p[1], q.target.name, "good", 13, { dx: 11, dy: -8, prio: 0 });
+    }
+    if (q.phase === "choose" && q.opts) q.opts.forEach((o, i) => {
+      const stub = [];
+      let acc = 0; for (const x of o.path) { for (const p of x.pts) stub.push(p); acc += x.len; if (acc > 90) break; }
+      const cut = []; let m = 0; for (let k = 0; k < stub.length; k++) { if (k) m += Math.hypot(stub[k][0] - stub[k - 1][0], stub[k][1] - stub[k - 1][1]); cut.push(stub[k]); if (m > 90) break; }
+      E("rt:o" + i, "polyline", { points: cut.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "), class: "rt-optline" }, G.hl);
+      const lp = along(cut, Math.min(70, m));
+      O("rt:ol" + i, lp[0], lp[1], OVM, "circle", { cx: 0, cy: 0, r: 10, class: "rt-optdot" }, undefined, { obst: 10, prio: 0 });
+      O("rt:ot" + i, lp[0], lp[1], OVM, "text", { x: 0, y: 4, "text-anchor": "middle", "font-size": 12, class: "rt-optnum" }, String(i + 1), { obst: 0, prio: 0 });
+    });
+    E("rt:car", "path", { d: "M-9 -6 L9 0 L-9 6 L-5 0 Z", class: "rt-car" }, G.marks);
+    rtPaint();
+  }
+  // ---------- 演習：住所から施設（2026-12-10。やりこみ） ----------
+  //   住所を見て、そこにある施設を4択で選ぶ。ダミーは近くの施設から、その住所にも当てはまってしまうものを除いて選ぶ
+  //   （住所が丁目までの施設なら、同じ丁目の施設はダミーにしない。番まであれば、同じ丁目でも番が分かっていてちがう施設はダミーにできる）
+  let FAC = null, facLoading = false;
+  function loadFac(cb) {
+    if (FAC) return cb && cb();
+    if (!window.TOKYO_FAC) {
+      if (facLoading) return; facLoading = true;
+      const sc = document.createElement("script"), v = (document.querySelector('script[src*="game.js"]').getAttribute("src").match(/\?v=[^"&]*/) || [""])[0];
+      sc.src = "data/fac.js" + v;
+      sc.onload = () => { facLoading = false; loadFac(cb); };
+      sc.onerror = () => { facLoading = false; toast("施設のデータを読み込めませんでした", "", 0); };
+      document.head.appendChild(sc); return;
+    }
+    const D = window.TOKYO_FAC;
+    FAC = D.f.map(([name, x, y, ci, ti, ch, ban, go, cat], i) => ({ i, name, xy: [x, y], city: D.cities[ci], town: D.towns[ti], ch, ban, go, cat: D.cats[cat], ck: ci + "|" + ti + "|" + ch }));
+    cb && cb();
+  }
+  const facAddr = f => `${f.town}${f.ch ? f.ch + "丁目" : ""}${f.ban ? f.ban + "番" : ""}${f.go ? f.go + "号" : ""}`;
+  // ダミーにしてよいか（その住所にも当てはまらないか）
+  const facOkDummy = (t, f) => f.name !== t.name && (f.ck !== t.ck || (t.ban && f.ban && f.ban !== t.ban));
+  function fxQuestion() {
+    const { area } = session.unit;
+    const pool = FAC.filter(f => area === "all" || f.city === area), used = session.used || (session.used = new Set());
+    let t = null;
+    for (let k = 0; k < 50 && !t; k++) { const c = pick(pool); if (!used.has(c.i)) t = c; }
+    t = t || pick(pool); used.add(t.i);
+    const near = FAC.filter(f => facOkDummy(t, f)).map(f => ({ f, d: Math.hypot(f.xy[0] - t.xy[0], f.xy[1] - t.xy[1]) })).sort((a, b) => a.d - b.d).slice(0, 12);
+    const ds = []; for (const o of shuffle(near)) if (ds.length < 3 && !ds.some(x => x.name === o.f.name)) ds.push(o.f);
+    return { kind: "fac", it: { id: "fx:" + t.i, kind: "fac", name: t.name, xy: t.xy }, t, opts: shuffle([t, ...ds]) };
+  }
+  function startFx(area) {
+    loadFac(() => { startSession("fac", { area, full: `住所から施設（${exAreaLabel(area)}）` }); });
+  }
+  function startFxQuestion() {
+    q = fxQuestion(); pin = null; mode = "play"; lastId = q.it.id; q.t0 = Date.now();
+    q.home = frameOf([q.t.xy], 2500); animateView(q.home, 500);
+    render(); updateUI();
+  }
+  function answerFx(o) {
+    if (!q || q.answered) return;
+    const ok = o === q.t, ms = Date.now() - q.t0;
+    session.n += 1; session.ms += ms; if (ok) session.ok += 1;
+    S.answers += 1; S.days[today()] = (S.days[today()] || 0) + 1; save();
+    q.answered = true; q.ok = ok; q.picked = o; q.ms = ms;
+    playSE(ok ? "ok" : "ng");
+    q.home = frameOf(q.opts.map(f => f.xy), 600); animateView(q.home, 600);
+    render(); updateUI();
+  }
+  function fxUI() {
+    const t = q.t;
+    if (!q.answered) {
+      top.innerHTML = `<span class="tag">住所から施設</span><div class="pname">${esc(t.city)} <span class="big">${esc(facAddr(t))}</span></div>`;
+      sub.innerHTML = `この住所にある施設は？`;
+      const box = document.createElement("div"); box.className = "choices";
+      q.opts.forEach((o, i) => box.appendChild(btn(`${numTag(i)}${esc(o.name)}`, "", () => answerFx(o))));
+      bar.appendChild(box); bar.appendChild(menuRow());
+      return;
+    }
+    top.innerHTML = (q.ok ? `<span class="good">正解</span>` : `<span class="miss">ちがう</span>`) + `　${esc(t.name)}`;
+    sub.innerHTML = `${esc(t.cat)}・${esc(t.city)} ${esc(facAddr(t))}<br>${fmtSec(q.ms)}`;
+    const box = document.createElement("div"); box.className = "choices";
+    q.opts.forEach(o => box.appendChild(btn(`${esc(o.name)}<small class="fx-addr">${esc(o.cat)}・${o.city !== t.city ? esc(o.city) + " " : ""}${esc(facAddr(o))}</small>`, o === t ? "right" : o === q.picked ? "wrong" : "", () => animateView(frameOf([o.xy], 400), 500))));
+    bar.appendChild(box);
+    bar.appendChild(row(btn("次へ", "primary next", nextQuestion)));
+    bar.appendChild(menuRow());
+  }
+  function drawFac(label) {
+    if (!q || q.kind !== "fac" || !q.answered) return;
+    q.opts.forEach((o, i) => {
+      const cls = o === q.t ? "right" : o === q.picked ? "wrong" : "";
+      O("fx:" + i, o.xy[0], o.xy[1], OVM, "polygon", { points: tri(0, 0, o === q.t ? 9 : 6), class: "fco " + cls }, undefined, { obst: 8, prio: 0 });
+      label("fxl:" + i, o.xy[0], o.xy[1], o.name, cls === "right" ? "good" : cls === "wrong" ? "miss" : "", o === q.t ? 14 : 12, { dx: 10, dy: -8, prio: 0 });
+    });
+  }
+  // 段階3：ヒントなしの入力の正解が「別の日に2回」そろい、置く問題を1回以上やっていたら「覚えた」
+  //   「知ってる」を押した地点は、次の入力でヒントなしで正解したら、そのまま「覚えた」
+  function maybeMemorize(it, events) {
+    const st = stOf(it);
+    if (st.stage === 3 && (st.okDays || []).length >= C.stage.okDaysToMemorize && (!C.stage.placeToMemorize || !placeable(it) || st.place.n > 0)) { st.stage = 4; st.streak = 0; srsSet(st, st.srs ? st.srs.lvl : 0); events.push({ t: "mem", it }); }
+  }
+  function answerInput(text, opts) {
+    if (!q || q.answered) return;
+    const it = q.it, st = stOf(it), events = [];
+    const res = opts && opts.timeout ? { r: "wrong", timeout: true } : opts && opts.giveup ? { r: "wrong", giveup: true } : TN.judge(text, { item: it, keys: keysOf(it) }, allKeys());
+    const ok = res.r !== "wrong", hinted = !!q.hintUsed;
+    q.answered = true; q.res = res; q.text = text; q.ok = ok; q.other = res.other || res.ambiguous || null;
+    if (mode === "test") { testRecord(); return; }
+    playSE(ok ? "ok" : "ng");
+    touch(st);
+    st.nIn += 1;
+    if (ok) {
+      st.okIn += 1; if (res.r === "close") st.close += 1;
+      if (hinted) st.hintOk += 1;
+      else { st.okNoHint = (st.okNoHint || 0) + 1; st.okDays = [...new Set([...(st.okDays || []), today()])].slice(-5); }
+      if (st.claimed && st.stage < 4) {
+        if (!hinted) { st.stage = 4; st.claimed = false; st.streak = 0; srsSet(st, st.srs ? st.srs.lvl : 0); events.push({ t: "mem", it }); }
+      } else
+      if (q.skipped && st.stage == null) { st.stage = 4; st.presentQ = S.qn; srsSet(st, 0); events.push({ t: "mem", it }); }
+      else if (st.stage === 3) maybeMemorize(it, events);
+      else if (st.stage >= 4) { srsAnswer(st, true); if (st.stage === 4) { st.streak += 1; if (st.streak >= cfg.streakToTest) { st.stage = 5; st.streak = 0; events.push({ t: "s5", it }); } } }
+    } else {
+      st.streak = 0;
+      if (st.stage >= 4) srsAnswer(st, false);
+      if (st.stage != null) addReview(it); // 外した地点は、少しあとでもう一度出す
+      if (q.skipped && st.stage == null) { st.stage = 1; st.presentQ = S.qn; } // 「最初から段階4」で答えられなかった地点は、答え合わせで見たので4択から
+      else if (st.stage === 5) st.stage = 4;
+      else if (st.stage === 4) st.stage = 3;
+      if (st.stage === 3) st.okNoHint = 0;
+      if (st.claimed) { st.claimed = false; events.push({ t: "unclaim", it }); } // 「知ってる」で答えられなかったら、ふつうの段階に戻る
+    }
+    save();
+    q.home = frameOf([...framePts(it), ...(q.other ? framePts(q.other) : [])], 1500);
+    animateView(q.home, 600);
+    render(); updateUI(); play(events, 400);
+  }
+  function nearestItem(xy, except) {
+    let best = null, bd = Infinity;
+    for (const it of ITEMS) { if (!placeable(it) || it === except) continue; const d = Math.hypot(it.xy[0] - xy[0], it.xy[1] - xy[1]); if (d < bd) { bd = d; best = it; } }
+    return { it: best, d: bd };
+  }
+  function answerPlace() {
+    if (!q || q.answered || !pin) return;
+    const it = q.it, st = stOf(it), events = [], p = st.place;
+    const d = Math.hypot(pin[0] - it.xy[0], pin[1] - it.xy[1]);
+    playSE(gradeOf(it, d) <= 1 ? "ok" : "ng");
+    const prevLast = p.last, prevBest = p.best, prevR = p.r;
+    p.r = p.r == null ? d : 0.5 * p.r + 0.5 * d;
+    p.n += 1; p.last = d;
+    if (p.best == null || d < p.best) p.best = d;
+    if (prevBest != null && d < prevBest && d < 600) events.push({ t: "best", it, d });
+    touch(st);
+    if (st.stage === 1) st.stage = 2; // 段階2（位置）を一度やった印。4択の進み方は段階1と同じ
+    if (onlyPlace(it)) {
+      // 方角の出口は置く問題だけなので、くっきり（150m）以内を正解として、4択・入力と同じように段階を進める
+      const ok = d <= (C.place.sharp.exit || 150);
+      if (ok) {
+        st.ok1 = (st.ok1 || 0) + 1;
+        if (st.stage < 3 && st.ok1 >= cfg.choiceToInput) st.stage = 3;
+        else if (st.stage === 3) { st.okDays = [...new Set([...(st.okDays || []), today()])]; if (st.claimed) st.claimed = false; }
+        else if (st.stage >= 4) srsAnswer(st, true);
+      } else if (st.stage >= 4) { srsAnswer(st, false); st.stage = 3; }
+    }
+    maybeMemorize(it, events);
+    save();
+    const nn = nearestItem(pin, null);
+    q.answered = true;
+    q.result = { tap: pin, d, dir: dirOf(pin[0] - it.xy[0], pin[1] - it.xy[1]), prevLast, prevR, near: nn.it, nearD: nn.d, nearDir: nn.it ? dirOf(pin[0] - nn.it.xy[0], pin[1] - nn.it.xy[1]) : "" };
+    pin = null;
+    q.home = frameOf([q.result.tap, it.xy], it.kind === "exit" ? 300 : 1200);
+    animateView(q.home, 650);
+    render(); updateUI(); play(events, 450);
+  }
+  // 「知ってる」：すぐには「覚えた」にしない。次に出たとき、ヒントなしの名前の入力で正解したら「覚えた」
+  //   答えたあとに押したときは、もう一度押すと取り消せる
+  function knewIt() {
+    if (!q) return;
+    const it = q.it, st = stOf(it);
+    if (q.answered && q.marked) { Object.assign(st, q.marked); q.marked = null; save(); render(); updateUI(); return; }
+    const before = JSON.parse(JSON.stringify(st));
+    if (st.stage == null) st.presentQ = S.qn;
+    st.stage = Math.max(3, st.stage || 0); st.claimed = true; st.streak = 0;
+    const msg = `知ってる　<b>${esc(it.name)}</b>：次に出たとき、名前を入力して正解したら「覚えた」`;
+    playSE("ok"); // 「知ってる」も正解の音（2026-12-09 開発者の希望。取り消しでは鳴らさない）
+    if (!q.answered) { touch(st); save(); toast(msg, "", 0); nextQuestion(); return; }
+    q.marked = before; save(); toast(msg, "", 0); render(); updateUI();
+  }
+  // 「覚えた」地点の「知ってる」：答えずに、その復習を正解として扱う（次に出るまでの間隔を1段のばす）
+  function knewReview() {
+    if (!q) return;
+    const it = q.it, st = stOf(it);
+    const before = JSON.parse(JSON.stringify(st));
+    srsSet(st, (st.srs ? st.srs.lvl : 0) + 1);
+    S.reviewQ = S.reviewQ.filter(id => id !== it.id);
+    const msg = `知ってる　<b>${esc(it.name)}</b>：次は ${SRS[st.srs.lvl]} 日後に出します`;
+    playSE("ok"); // 「知ってる」も正解の音（2026-12-09 開発者の希望。取り消しでは鳴らさない）
+    if (!q.answered) { touch(st); save(); toast(msg, "", 0); nextQuestion(); return; }
+    q.marked = before; save(); toast(msg, "", 0); render(); updateUI();
+  }
+  function play(events, delay) {
+    events.forEach((e, i) => {
+      const d = delay + i * 700;
+      if (e.t === "mem") toast(`覚えた！　<b>${esc(e.it.name)}</b>`, "big", d);
+      else if (e.t === "s5") toast(`${esc(e.it.name)}　3回続けて正解（段階5）`, "", d);
+      else if (e.t === "best") toast(`${esc(e.it.name)}　自己ベスト ${fmt(e.d)}`, "", d);
+      else if (e.t === "unclaim") toast(`${esc(e.it.name)}　「知ってる」を外しました。ふつうの順で覚えます`, "", d);
+    });
+  }
+
+  // ---------- テスト ----------
+  function testPool(range) {
+    let pool = ITEMS.filter(it => isSeen(it) && !onlyPlace(it) && usable(it));
+    if (range.type === "ward") pool = pool.filter(it => placeable(it) ? window.Explain.wardOf(it.lon, it.lat) === range.ward : it.pts.some((p, i) => i % 6 === 0 && window.Explain.wardOf(...unP(p)) === range.ward));
+    if (range.type === "road") pool = pool.filter(it => (it.kind === "x" && it.roads.includes(range.road)) || (it.kind === "road" && it.name === RBY[range.road].name) || (it.kind === "station" && ROADS && RBY[range.road].axis.some(a => Math.hypot(a.x - it.xy[0], a.y - it.xy[1]) < 600)));
+    return pool;
+  }
+  function startTest(range, count) {
+    const pool = shuffle(testPool(range));
+    if (pool.length < 3) { toast("この範囲で、まだ見た地点が足りません（3つ以上必要）", "", 0); return; }
+    test = { range, items: pool.slice(0, count), i: 0, rec: [], t0: Date.now() };
+    mode = "test";
+    testQuestion();
+  }
+  let timer = null;
+  function testQuestion() {
+    const it = test.items[test.i];
+    const st = peek(it);
+    const sec = st && st.stage >= 4 ? C.test.secKnown : C.test.secLearning;
+    startQuestion({ kind: "input", it, test: true, sec, start: Date.now() });
+    clearInterval(timer);
+    timer = setInterval(() => {
+      if (!q || q.answered || mode !== "test") { clearInterval(timer); return; }
+      const left = q.sec - (Date.now() - q.start) / 1000;
+      const bar = document.querySelector(".timer i"); if (bar) bar.style.width = Math.max(0, 100 * left / q.sec) + "%";
+      if (left <= 0) { clearInterval(timer); const f = document.querySelector("#bar input.answer"); answerInput(f ? f.value : "", { timeout: true }); }
+    }, 100);
+  }
+  function testRecord() {
+    clearInterval(timer);
+    const it = q.it;
+    test.rec.push({ id: it.id, r: q.res.r, hint: !!q.hintUsed, timeout: !!q.res.timeout, sec: (Date.now() - q.start) / 1000, text: q.text });
+    // 外した地点は復習に回し、段階を戻す（覚えたは戻ることがある）
+    if (q.res.r === "wrong") {
+      const st = stOf(it);
+      if (st.stage >= 4) { srsAnswer(st, false); st.stage = 3; st.streak = 0; st.okNoHint = 0; }
+      addReview(it);
+    }
+    save();
+    q.home = frameOf([...framePts(it), ...(q.other ? framePts(q.other) : [])], 1500);
+    animateView(q.home, 500);
+    render(); updateUI();
+  }
+  function testNext() {
+    test.i += 1;
+    if (test.i >= test.items.length) {
+      const sum = { n: test.rec.length, exact: 0, norm: 0, close: 0, wrong: 0, hint: 0 };
+      for (const r of test.rec) { sum[r.r] += 1; if (r.hint) sum.hint += 1; }
+      S.tests.push({ at: new Date().toISOString(), range: test.range, ...sum });
+      save();
+      mode = "testresult"; q = null; render(); updateUI(); return;
+    }
+    testQuestion();
+  }
+
+  // ---------- 説明の文 ----------
+  const crossNote = t => { const all = [...(t.roadNames || []), ...(t.cross || []).map(c => crossName(t, c))]; return all.length > 1 ? all.join(" × ") : all.length ? `${all[0]}沿い` : ""; };
+  const dirFrom = (a, b) => dirOf(b.xy[0] - a.xy[0], b.xy[1] - a.xy[1]);
+  function whereNote(it) {
+    if (it.kind === "road") return endsNote(it) + tokyoNote(it);
+    const parts = [];
+    if (it.kind === "x") parts.push(crossNote(it));
+    if (it.kind === "exit") parts.push(`${it.station}駅の出口`, it.faces ? `面する通り：${it.faces}` : "");
+    if (it.kind === "facility") parts.push(it.use);
+    if (it.kind === "ic") parts.push(`${icType(it)}　${icRoutes(it)}`);
+    if (it.kind === "station" && it.lines) parts.push(it.lines.join("・"));
+    else if (it.kind === "station" && it.info) parts.push(it.info.lines.map(l => l.operator).join("・"));
+    return parts.filter(Boolean).join("　");
+  }
+  // 起点・終点の表示：交差点名（交差点名板の表記）があればそれ、なければ出典の住所
+  // 注記（「標識なし」など）は名前のあとに付ける
+  const withNote = (t, e) => e.note ? `${t}（${e.note}）` : t;
+  const endLabel = e => withNote(e.name ? e.name.replace(/(交差点|交叉点)$/, "") : e.place || "（出典で確認中）", e);
+  const endLabelX = e => withNote(e.name ? (e.isX ? withX(e.name) : e.name) : e.place || "（出典で確認中）", e); // 解説用。橋などの名前には「交差点」を付けない
+  // 起点か終点が都外の通りは、答えと解説に都内の区間を添える
+  const tokyoNote = it => it.outside && it.tokyoSection ? `（都内の区間は ${it.tokyoSection.kiten} 〜 ${it.tokyoSection.shuten}）` : "";
+  const endsNote = it => it.endPts.length ? it.endPts.map(e => `${e.role} ${endLabel(e)}`).join(" → ") : "起点・終点は出典で確認中";
+  function endDetail(e) {
+    const nm = e.name ? (e.isX ? withX(e.name) : e.name) : e.place || "（出典で確認中）";
+    let h = `<b>${e.role}：${esc(nm)}</b>${e.yomi ? `<span class="muted">（${esc(e.yomi)}）</span>` : ""}${e.note ? `<b>（${esc(e.note)}）</b>` : ""}`;
+    if (e.name && e.place) h += `<br>${esc(e.place)}${e.outside ? "（東京都の外）" : ""}`;
+    else if (!e.name && e.outside) h += `<br><span class="muted">東京都の外</span>`;
+    if (e.signal && e.signal.by) h += `<br><span class="muted">地図の印：${e.signal.by === "開発者調べ" ? "開発者調べの位置" : "開発者が確認した位置"}</span>`;
+    else if (e.signal) h += `<br><span class="muted">地図の印：同じ名前の信号の位置（OpenStreetMap）</span>`;
+    else if (e.near) h += `<br><span class="muted">地図の印はありません。描いている線の${e.outside ? "端の先（都外）" : e.beyond ? "端の先" : "端の付近"}にあります</span>`;
+    else h += `<br><span class="muted">地図の印はありません（${e.outside ? "地図の範囲の外" : "位置を確かめられないため"}）</span>`;
+    return h;
+  }
+  const crossRoads = it => [...(roadNear.get(it) || new Map()).entries()].filter(([, d]) => d < 40).map(([o]) => o.name);
+  const OPP = { 東: "西", 西: "東", 南: "北", 北: "南", 北東: "南西", 南西: "北東", 北西: "南東", 南東: "北西" };
+  function explain() {
+    const X = window.Explain; if (!X || !q) return;
+    const t = q.it, secs = [], sources = [];
+    const rs = readingsOf(t);
+    if (!onlyName(t)) secs.push({ h: "読み", html: rs.length ? rs.map(r => `${esc(r.kana)}${PLAIN_KIND.has(r.kind) ? "" : `<span class="muted">（${esc(r.kind)}）</span>`}`).join("<br>") + (rs.length > 1 ? `<br><span class="muted">どの読みで答えても正解です</span>` : "") : `<span class="muted">読み未確認（出典で確かめられていないため、ひらがなの答えは正解にしていません）</span>` });
+    for (const r of rs) if (r.src) sources.push({ ...r.src, note: "読み" });
+    if (t.kind === "exit") {
+      secs.push({ h: "出口", html: `<b>${esc(t.station)}駅 ${esc(t.name)}</b>${t.aliases && t.aliases.length ? `<br><span class="muted">「${esc(t.aliases.join("・"))}」と答えても正解です</span>` : ""}` });
+      if (t.faces) secs.push({ h: "面する通り", html: `<b>${esc(t.faces)}</b>` });
+      else { const r = nearestRoad(t.xy, 60); if (r) secs.push({ h: "近くの通り", html: `<b>${esc(r.name)}</b><span class="muted">（約${Math.round(r.d / 5) * 5 || 5}m。地図データから計算）</span>` }); }
+      if (t.exitType && t.station) { const st = STATION_ITEMS.find(s => s.id === t.stationId); if (st && st.exitsUnnamed) secs.push({ h: "ほかの出口", html: `<span class="muted">OpenStreetMap に名前・番号のない出入口が ${st.exitsUnnamed} か所あります（収録していません）</span>` }); }
+      if (t.gates) secs.push({ h: "つながる改札", html: esc(t.gates) });
+      if (t.gatesSrc) sources.push({ ...t.gatesSrc, note: "出口と改札" });
+      for (const f of t.facesSrc || []) sources.push({ ...f, note: "面する通り" });
+      if (t.posSrc) sources.push({ ...t.posSrc, note: "出口の位置" });
+      // 近くの施設（この出口から 300m 以内を近い順に3つまで）
+      const nf = FACS.map(f => ({ f, d: Math.hypot(f.xy[0] - t.xy[0], f.xy[1] - t.xy[1]) })).filter(o => o.d <= 300).sort((a, b) => a.d - b.d).slice(0, 3);
+      if (nf.length) secs.push({ h: "近くの施設", html: nf.map(o => `${esc(o.f.name)}<span class="muted">（${esc(dirFrom(t, o.f))}へ ${fmt(o.d)}）</span>`).join("<br>") });
+    }
+    if (t.kind === "ic") {
+      secs.push({ h: "種別", html: `<b>${esc(icType(t))}</b>${t.aliases && t.aliases.length ? `<br><span class="muted">「${esc(t.aliases.join("・"))}」と答えても正解です</span>` : ""}` });
+      secs.push({ h: "路線", html: esc((t.routes || []).join("・")) });
+      if (t.posNote) secs.push({ h: "地図の印", html: `<span class="muted">${esc(t.posNote)}</span>` });
+      for (const s of t.srcs || []) sources.push(s);
+    }
+    if (t.kind === "facility") {
+      secs.push({ h: "用途", html: `<b>${esc(t.use)}</b>` });
+      // 最寄りの出口（400m 以内を近い順に2つまで）
+      const ne = EXITS.map(e => ({ e, d: Math.hypot(e.xy[0] - t.xy[0], e.xy[1] - t.xy[1]) })).filter(o => o.d <= 400).sort((a, b) => a.d - b.d).slice(0, 2);
+      if (ne.length) secs.push({ h: "最寄りの出口", html: ne.map(o => `${esc(xl(o.e))}<span class="muted">（${esc(dirFrom(t, o.e))}へ ${fmt(o.d)}）</span>`).join("<br>") });
+      if (t.src) sources.push({ ...t.src, note: "名前・位置・用途の区分" });
+      if (t.wpSrc) sources.push({ ...t.wpSrc, note: "施設の記事" });
+      if (t.added) sources.push({ title: t.added, url: null, quote: "候補に足した施設", note: "選んだ理由" });
+    }
+    if (t.kind === "station" && t.lines && !t.info) {
+      secs.push({ h: "乗り入れ路線", html: esc(t.lines.join("・")) });
+      if (t.linesSrc) sources.push({ ...t.linesSrc, note: "乗り入れ路線" });
+    }
+    if (t.kind === "station") {
+      const info = t.info;
+      if (info) {
+        secs.push({ h: "所在地", html: esc(info.address) });
+        secs.push({ h: "乗り入れ路線", html: "<ul>" + info.lines.map(l => `<li><b>${esc(l.operator)}</b>　${esc(l.lines.join("・"))}</li>`).join("") + "</ul>" });
+        if (info.roads && info.roads.length) secs.push({ h: "駅の近く（250m以内）を通る道路", html: esc(info.roads.join("・")) });
+        if (info.src) sources.push({ ...info.src, note: "所在地・乗り入れ路線" });
+      }
+    }
+    if (t.kind === "x") {
+      secs.push({ h: "場所", html: `<b>${esc(crossNote(t))}</b>` });
+      const seq = [];
+      for (const rid of t.roads) {
+        const o = ORDER[rid] || [], i = o.indexOf(t);
+        if (i < 0 || o.length < 2) continue;
+        const a = Math.max(0, i - 2), b = Math.min(o.length - 1, i + 2), win = o.slice(a, b + 1);
+        const d = dirFrom(win[0], win[win.length - 1]);
+        seq.push(`<b>${esc(RBY[rid].name)}</b>を${esc(OPP[d])}から${esc(d)}へ<br>${a > 0 ? "… → " : ""}${win.map(x => x === t ? `<span class="hl">${esc(xl(x))}</span>` : esc(xl(x))).join(" → ")}${b < o.length - 1 ? " → …" : ""}`);
+      }
+      if (seq.length) secs.push({ h: "道路沿いの並び", html: seq.join("<br><br>") });
+      if (t.src) sources.push({ ...t.src, note: "交差点の名前と位置（交差点の一覧）" });
+      for (const [c, r] of Object.entries(t.crossRefs || {})) sources.push({ ...r.src, note: `${c}の道路番号` });
+      const note = (window.X_NOTES || {})[t.xid];
+      if (note) { secs.push({ h: "名前のもと", html: esc(note.text) }); sources.push({ ...note.src, note: "名前のもと" }); }
+    }
+    if (t.kind === "road") {
+      const cr = crossRoads(t);
+      let eh = t.endPts.length ? t.endPts.map(endDetail).join("<br><br>") : `<span class="muted">起点・終点は、まだ出典で確かめられていません</span>`;
+      if (t.tokyoSection) eh += `<br><br>${t.outside ? "<b>都内の区間</b>" : "都内の区間"}（東京都通称道路名一覧表）：${esc(t.tokyoSection.kiten)} 〜 ${esc(t.tokyoSection.shuten)}`;
+      if (t.endsStatus === "conflict") eh += `<br><span class="muted">出典によって起点・終点の書き方が分かれています</span>`;
+      secs.push({ h: "起点と終点", html: eh });
+      if (refText(t)) {
+        secs.push({ h: "道路番号", html: `${esc(refText(t))}<br><span class="muted">${t.refs.map(r => `${r.kind}${r.no}号：地図に描いている区間の約${Math.round(r.share * 100)}%`).join("<br>")}</span>` });
+        for (const sr of t.refSrc || []) sources.push({ ...sr, note: "道路番号" });
+      }
+      for (const e of t.endPts) {
+        for (const sr of e.sources || []) sources.push({ title: sr.title, url: sr.url, quote: sr.quote, note: `${e.role}` });
+        if (e.signal && e.signal.osm) sources.push({ title: `OpenStreetMap node ${e.signal.osm}`, url: `https://www.openstreetmap.org/node/${e.signal.osm}`, note: `${e.role}の位置` });
+      }
+      secs.push({ h: "この通りについて", html: `地図に描いている区間の長さ 約${(t.len / 1000).toFixed(1)}km${cr.length ? `<br>交わる主な通り：${esc(cr.slice(0, 12).join("・"))}` : ""}` });
+      const wards = [...new Set(t.pts.filter((p, i) => i % 4 === 0).map(p => X.wardOf(...unP(p))).filter(Boolean))];
+      if (wards.length) secs.push({ h: "通る区・市", html: esc(wards.join("・")) });
+    }
+    if (q.picked && q.picked !== t) secs.push({ h: "あなたが選んだもの", html: `<b>${esc(xl(q.picked))}</b>${placeable(t) && placeable(q.picked) ? `：ここから${esc(dirFrom(t, q.picked))}へ ${fmt(Math.hypot(t.xy[0] - q.picked.xy[0], t.xy[1] - q.picked.xy[1]))}` : ""}` });
+    if (q.other) secs.push({ h: "あなたが答えた名前", html: `<b>${esc(xl(q.other))}</b>は別の${esc(KIND[q.other.kind].label)}です。${placeable(t) && placeable(q.other) ? `ここから${esc(dirFrom(t, q.other))}へ ${fmt(Math.hypot(t.xy[0] - q.other.xy[0], t.xy[1] - q.other.xy[1]))}` : ""}` });
+    if (q.kind === "place" && q.result) {
+      const r = q.result, [lon, lat] = unP(r.tap), w = X.wardOf(lon, lat);
+      secs.push({ h: "あなたが置いた所", html: `${w ? esc(w) + "の中。" : ""}正解から${esc(r.dir)}に ${fmt(r.d)}${r.near && r.near !== t ? `<br>いちばん近い地点は<b>${esc(xl(r.near))}</b>（${esc(KIND[r.near.kind].label)}）。そこから${esc(r.nearDir)}に ${fmt(r.nearD)}` : ""}` });
+    }
+    sources.push(X.SRC.osm, X.SRC.ksj);
+    const ward = placeable(t) ? X.wardOf(t.lon, t.lat) : "";
+    X.open({ title: t.kind === "road" ? withRef(t) : xl(t), sub: `${ward || ""}　${KIND[t.kind].label}`, sections: secs, sources });
+  }
+  function mapBtn() {
+    const t = q.it;
+    return btn("地図", "ghost", () => window.RealMap && RealMap.open({
+      title: `${t.name}（${KIND[t.kind].label}）`, sub: whereNote(t),
+      guess: q.kind === "place" && q.result ? unP(q.result.tap) : null, truth: [t.lon, t.lat], truthLabel: t.name,
+    }));
+  }
+
+  // ---------- 画面 ----------
+  const top = $("prompt"), sub = $("sub"), stats = $("stats"), bar = $("bar"), card = $("card");
+  function btn(label, cls, fn, disabled) {
+    const b = document.createElement("button");
+    b.className = cls || ""; b.innerHTML = label; b.disabled = !!disabled; b.type = "button";
+    b.addEventListener("click", fn);
+    return b;
+  }
+  function row(...els) { const d = document.createElement("div"); d.className = "row"; els.filter(Boolean).forEach(e => d.appendChild(e)); return d; }
+  function armed(b, msg) {
+    if (b.dataset.armed) return true;
+    b.dataset.armed = "1"; b.textContent = msg; return false;
+  }
+  function counts() {
+    const by = {};
+    for (const k of Object.keys(KIND)) by[k] = { all: 0, mem: 0, seen: 0 };
+    // 主要だけを数える。やりこみは deep に別に数える
+    const MAIN = ITEMS.filter(it => !isDeep(it)), DEEP = ITEMS.filter(isDeep);
+    for (const it of MAIN) { const b = by[it.kind]; b.all++; if (isSeen(it)) b.seen++; if (isMemorized(it)) b.mem++; }
+    const all = MAIN.length, mem = MAIN.filter(isMemorized).length, seen = MAIN.filter(isSeen).length;
+    return { by, all, mem, seen, deep: { all: DEEP.length, mem: DEEP.filter(isMemorized).length, seen: DEEP.filter(isSeen).length } };
+  }
+  function statChips() {
+    const cur = session ? Math.min(session.n + (q && !q.answered && q.kind !== "present" ? 1 : 0), session.len) : 0;
+    if (session && session.type === "unit") { const u = unitStat(session.unit); return `<span class="chip">${esc(session.unit.full)}　覚えた <b>${u.mem}</b> / ${u.n}</span><span class="chip">${cur} / ${session.len} 問</span>`; }
+    if (session && session.type === "review") return `<span class="chip">復習　<b>${cur}</b> / ${session.len}</span>`;
+    if (session && session.type === "ex") return `<span class="chip">${esc(session.unit.full)}</span><span class="chip">${cur} / ${session.len} 問　正解 <b>${session.ok}</b></span>`;
+    if (session && session.type === "fac") return `<span class="chip">${esc(session.unit.full)}</span><span class="chip">${Math.min(session.n + (q && !q.answered ? 1 : 0), session.len)} / ${session.len} 問　正解 <b>${session.ok}</b></span>`;
+    if (session && session.type === "route") return `<span class="chip">${esc(session.unit.full)}</span><span class="chip">${Math.min(session.n + 1, session.len)} / ${session.len} 問　正解 <b>${session.ok}</b> / ${session.steps || 0}</span>`;
+    if (session && session.type === "drill") return `<span class="chip">${esc(session.unit.full)}</span><span class="chip">${cur} / ${session.len} 問　正解 <b>${session.ok}</b></span>`;
+    const c = counts();
+    const nd = ITEMS.filter(it => usable(it) && isMemorized(it) && isDue(it)).length;
+    return `<span class="chip">覚えた <b>${c.mem}</b></span><span class="chip">見た <b>${c.seen}</b></span>${nd ? `<span class="chip">復習 <b>${nd}</b></span>` : ""}`;
+  }
+  const yomiChip = it => yomiOf(it) || onlyName(it) ? "" : `<span class="yomi-un" title="読みを出典で確かめられていない地点です。漢字で答えてください">読み未確認</span>`;
+  function stageText(it) {
+    const st = peek(it); if (!st || st.stage == null) return "はじめて";
+    return ["見る", "4択", "4択・置く", "入力（ヒントあり）", "入力", "入力（3回連続正解）"][st.stage];
+  }
+  function speak(kana) {
+    try { const u = new SpeechSynthesisUtterance(kana); u.lang = "ja-JP"; speechSynthesis.cancel(); speechSynthesis.speak(u); } catch (e) { /* 読み上げできない環境 */ }
+  }
+  // 読みの登録（読み未確認の地点、または出典の読みを自分の読みで上書き）
+  function yomiEditor(it) {
+    const box = document.createElement("div"); box.className = "row yomi-edit";
+    const f = document.createElement("input"); f.type = "text"; f.placeholder = "追加する読み（ひらがな）";
+    f.setAttribute("lang", "ja");
+    // 変換中の Enter は変換の確定。確定のあとの Enter で登録する（次の問題へは進まない）
+    f.addEventListener("keydown", e => {
+      if (e.key !== "Enter") return;
+      e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault(); ok.click();
+    });
+    const ok = btn("登録", "ghost", () => {
+      const v = TN.kataToHira(f.value.trim().normalize("NFKC"));
+      if (!v) { updateUI(); return; }
+      if (!/^[ぁ-ゟー]+$/.test(v)) { toast("ひらがなで入力してください", "", 0); return; }
+      if (readingsOf(it).some(r => r.kana === v)) { toast("その読みはもう入っています", "", 0); return; }
+      S.yomiAdd[it.id] = [...(S.yomiAdd[it.id] || []), v];
+      save(); toast(`読みを追加しました：${esc(v)}（この端末だけ。書き出しに含まれます）`, "", 0); updateUI();
+    });
+    box.append(f, ok, btn("やめる", "ghost", () => updateUI()));
+    bar.insertBefore(box, bar.firstChild);
+    f.focus({ preventScroll: true });
+  }
+  function yomiLine(it) {
+    const rs = readingsOf(it), y = rs[0];
+    const s = document.createElement("div"); s.className = "yomi-line";
+    s.innerHTML = y ? `読み：` : `読み：<span class="yomi-un">未確認</span>`;
+    for (const r of rs) {
+      const sp = document.createElement("span"); sp.className = "yomi-item";
+      sp.innerHTML = `<b>${esc(r.kana)}</b>${PLAIN_KIND.has(r.kind) ? "" : `<small>（${esc(r.kind)}）</small>`}`;
+      // 自分で追加した読みは消せる
+      if (r.user) sp.appendChild(btn("×", "ghost tiny x", () => { S.yomiAdd[it.id] = (S.yomiAdd[it.id] || []).filter(k => k !== r.kana); if (!S.yomiAdd[it.id].length) delete S.yomiAdd[it.id]; save(); toast(`読みを消しました：${esc(r.kana)}`, "", 0); updateUI(); }));
+      s.appendChild(sp);
+    }
+    if (y) { const b = btn("🔊", "ghost tiny", () => speak(y.kana)); b.title = "読み上げ"; s.appendChild(b); }
+    s.appendChild(btn("読みを追加", "ghost tiny", () => yomiEditor(it)));
+    return s;
+  }
+  // 地点を、上の帯と下の帯のあいだの見えている範囲の真ん中へ、なめらかに動かす（縮尺はそのまま。通りは全体が入る縮尺）
+  function focusItem(o) {
+    const rc = appEl.getBoundingClientRect();
+    const t = topEl ? topEl.getBoundingClientRect().bottom - rc.top : 0;
+    const barEl = $("bar"), b = barEl ? barEl.getBoundingClientRect().top - rc.top : H;
+    const mid = b > t + 40 ? (t + b) / 2 : H / 2;
+    let to;
+    if (placeable(o)) to = { cx: o.xy[0], cy: o.xy[1], mpp: view.mpp };
+    else { const f = frameOf(framePts(o), 3000); to = { cx: f.cx, cy: f.cy + ((PAD_TOP - PAD_BOT) / 2) * f.mpp, mpp: f.mpp }; }
+    to.cy -= (mid - H / 2) * to.mpp;
+    animateView(to, 650);
+  }
+  function homeBtn() { const b = btn("◎ 出題位置に戻る", "ghost home", () => { if (q && q.home) animateView(q.home, 500); }); return b; }
+  // 問題の途中の「メニュー」：一発で戻らず、「中断しますか？」と1段階たずねる（開発者の希望）
+  function menuRow(...extra) {
+    return row(...extra, btn("メニュー", "ghost", askQuit));
+  }
+  function askQuit() {
+    if (document.getElementById("quitask")) return;
+    const ov = document.createElement("div"); ov.id = "quitask";
+    ov.innerHTML = `<div class="sheet quit"><h2>中断しますか？</h2><p class="small">ここまでに答えた分の記録は残ります。</p></div>`;
+    const close = () => ov.remove();
+    const acts = document.createElement("div"); acts.className = "actions";
+    acts.append(btn("中断してメニューへ", "primary", () => { close(); clearInterval(timer); mode = "title"; q = null; session = null; test = null; render(); updateUI(); }), btn("続ける", "ghost wide", close));
+    ov.firstChild.appendChild(acts);
+    ov.addEventListener("click", e => { if (e.target === ov) close(); });
+    appEl.appendChild(ov);
+  }
+  function knewBtn() {
+    const it = q.it;
+    if (q.answered && q.marked) return btn("「知ってる」を取り消す", "ghost know on", knewIt);
+    const st = peek(it) || {};
+    // 「覚えた」に届く問題（「知ってる」の確かめ、別の日の2回目の入力）には出さない
+    if (q.claimedQ || st.claimed) return null;
+    if (q.kind === "input" && st.stage === 3 && (st.okDays || []).filter(d => d !== today()).length >= C.stage.okDaysToMemorize - 1 && (!C.stage.placeToMemorize || !placeable(it) || st.place.n > 0)) return null;
+    return holdBtn("知ってる（長押し）", "ghost know", isMemorized(it) ? knewReview : knewIt, C.holdMs);
+  }
+  // 長押しで働くボタン。押しているあいだ、ボタンの中が左から満ちていく
+  function holdBtn(label, cls, fn, ms) {
+    const b = btn(label, cls + " hold", () => {});
+    b.style.setProperty("--hold", ms + "ms");
+    let tm = null;
+    const stop = () => { clearTimeout(tm); tm = null; b.classList.remove("holding"); };
+    b.addEventListener("pointerdown", e => {
+      e.preventDefault(); b.classList.add("holding");
+      tm = setTimeout(() => { stop(); fn(); }, ms);
+    });
+    for (const ev of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(ev, () => { if (tm) { stop(); toast(`${ms / 1000}秒ほど押し続けると記録します`, "", 0); } });
+    b.addEventListener("contextmenu", e => e.preventDefault());
+    return b;
+  }
+  function answeredRow(onNext) { return row(btn("解説", "ghost", explain), mapBtn(), btn("次へ", "primary next", onNext)); }
+
+  function inputBox(onSubmit) {
+    const it = q.it, wrap = document.createElement("div"); wrap.className = "answer-box";
+    const f = document.createElement("input");
+    f.type = "text"; f.className = "answer"; f.setAttribute("lang", "ja"); f.autocomplete = "off"; f.spellcheck = false;
+    f.placeholder = yomiOf(it) ? "名前を入力（ひらがなも可）" : "名前を漢字で入力";
+    // 変換中の Enter は変換の確定に使う。確定後の Enter で送信
+    f.addEventListener("keydown", e => {
+      if (e.key !== "Enter") return;
+      if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault(); e.stopPropagation(); onSubmit(f.value);
+    });
+    // 入力の途中に出していた独自の地点名の候補は、2026-12-08 になくした（開発者の希望）
+    const send = btn("答える", "primary", () => onSubmit(f.value));
+    const dunno = btn("わからない", "ghost", () => onSubmit("", { giveup: true }));
+    wrap.append(row(f, send, dunno));
+    return wrap;
+  }
+  let updateHint = () => {};
+  function hintText(it) {
+    const n = it.name;
+    return `${n[0]}${"＿".repeat(Math.max(0, n.length - 1))}（${n.length}文字）`;
+  }
+
+  // 上の問題文が変わったとき（答え合わせ・次の問題）は、パッと入れ替えずに、ふわっと出す
+  // 選択肢の番号（1〜4 のキーで選べる）は、キーボードのあるパソコンでだけ出す（スマホでは幅を食うだけ）
+  const numTag = i => navigator.maxTouchPoints > 0 ? "" : `${i + 1}. `;
+  // 選択肢は1行に収める（開発者の希望）：はみ出す名前は、収まるまで文字を小さくする（最小 10px）
+  function fitChoices() {
+    for (const b of bar.querySelectorAll(".choices button")) {
+      b.style.fontSize = "";
+      let fs = parseFloat(getComputedStyle(b).fontSize);
+      while (b.scrollWidth > b.clientWidth + 0.5 && fs > 10) { fs -= 0.5; b.style.fontSize = fs + "px"; }
+    }
+  }
+  // 名前を1行に収める：はみ出す間、名前の文字を小さくする（最小 16px）
+  // 紹介の名前：読みが出典で確かめられているときだけ、名前の上に読み（ルビ）をふる（2026-12-09 開発者の希望）
+  // 読みのルビは漢字の部分にだけ（2026-12-11 開発者の希望）。名前を漢字の続きとかなの続きに分け、かなの部分が読みと合う所で読みを切り分ける。
+  //   切り分けられないとき（英字・記号が読みに含まれる書き方など）は、名前全体に読みを付ける
+  const KANJI_RUN = /[\u3400-\u9fff\uf900-\ufaff々〆ヵヶ]+(?:ケ[\u3400-\u9fff\uf900-\ufaff々〆ヵヶ]+)*/g; // 霞ケ関の「ケ」は漢字の続きに入れる
+  const toHira = t => t.replace(/[\u30a1-\u30f6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+  const reEsc = t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  function rubySplit(name, kana) {
+    const parts = []; let last = 0, m; KANJI_RUN.lastIndex = 0;
+    while ((m = KANJI_RUN.exec(name))) { if (m.index > last) parts.push({ t: name.slice(last, m.index) }); parts.push({ t: m[0], k: true }); last = m.index + m[0].length; }
+    if (last < name.length) parts.push({ t: name.slice(last) });
+    if (!parts.some(p => p.k)) return esc(name); // 漢字がなければルビなし
+    // かなの部分は読みと同じ（カタカナはひらがなにして比べる。長音・中黒・空白はあってもなくてもよい）。それ以外の字があれば切り分けない
+    let src = "^";
+    for (const p of parts) {
+      if (p.k) { src += "(.+?)"; continue; }
+      if (!/^[\u3041-\u3096\u30a1-\u30fcー・ 　]+$/.test(p.t)) return null;
+      src += [...toHira(p.t)].map(c => /[ー・ 　]/.test(c) ? reEsc(c) + "?" : reEsc(c)).join("");
+    }
+    const mm = toHira(kana).match(new RegExp(src + "$"));
+    if (!mm) return null;
+    let i = 1;
+    return parts.map(p => p.k ? `<ruby>${esc(p.t)}<rt>${esc(mm[i++])}</rt></ruby>` : esc(p.t)).join("");
+  }
+  function presentName(it) {
+    const y = yomiOf(it);
+    if (!(y && y.kana) || onlyName(it)) return esc(it.name);
+    return rubySplit(it.name, y.kana) || `<ruby>${esc(it.name)}<rt>${esc(y.kana)}</rt></ruby>`;
+  }
+  function fitPrompt() {
+    for (const box of top.querySelectorAll(".pname")) {
+      const b = box.querySelector(".big"); if (!b) continue;
+      b.style.fontSize = "";
+      let fs = parseFloat(getComputedStyle(b).fontSize);
+      while (box.scrollWidth > box.clientWidth + 0.5 && fs > 16) { fs -= 1; b.style.fontSize = fs + "px"; }
+    }
+  }
+  let lastTopText = null;
+  function updateUI() {
+    updateUI0(); placeScale(); tintResult(); fitChoices(); fitPrompt();
+    const tt = top.textContent + "|" + sub.textContent;
+    if (lastTopText !== null && tt !== lastTopText && top.animate) {
+      for (const el of [top, sub]) el.animate([{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], { duration: 320, easing: "cubic-bezier(0.2, 0.7, 0.2, 1)" });
+    }
+    lastTopText = tt;
+  }
+  // 答え合わせの色（画面の上下の帯）。次の問題・ほかの画面になったら外す
+  let untintT = 0;
+  function tintResult() {
+    let r = "";
+    if (mode === "play" && q && q.kind === "present") r = "new"; // 紹介（新しい地点）は青い帯
+    else if (mode === "play" && q && q.answered) {
+      if (q.kind === "addr" || q.kind === "fac") r = q.ok ? "ok" : "ng";
+      else if (q.kind === "place") r = q.result ? (gradeOf(q.it, q.result.d) <= 1 ? "ok" : "ng") : "";
+      else if (q.ok === true) r = "ok";
+      else if (q.ok === false) r = "ng";
+    }
+    // 色（data-tint）は戻る動きの間も残す。染める・戻すは class "res-on" の付け外し（main.css で上下から伸び縮み）
+    if (r) { clearTimeout(untintT); appEl.dataset.tint = r; }
+    if (r && !appEl.classList.contains("res-on")) {
+      // 答え合わせの文字は作り直したばかり。いったん元の色（赤・緑）で描かせてから帯を付けると、白へ少しずつ変わる
+      void appEl.offsetHeight;
+      appEl.classList.add("res-on");
+      followStatusColor();
+    } else if (!r && appEl.classList.contains("res-on")) {
+      appEl.classList.remove("res-on"); followStatusColor();
+      // 戻りきったら色そのもの（data-tint）も外す。帯は縮めて透明にしただけで、色は青・緑・赤のまま残っていた。
+      // iPhone は画面の上の端にある要素の色を時計の部分に使うらしく、見えない帯の青を拾い続けていた（紹介の青が残る）
+      clearTimeout(untintT);
+      untintT = setTimeout(() => { if (!appEl.classList.contains("res-on")) { delete appEl.dataset.tint; followStatusColor(); } }, 650);
+    }
+  }
+  // 画面の上の時計・電池の部分も帯と一緒に染める：#app の地の色（main.css で帯と同じ進み方で変わる）を、
+  // 色が変わっている間は毎フレーム theme-color にも写す（iPhone はこのどちらかの色をその部分に使う）
+  // iPhone で効かなかった（#app の色が --wash の変化で変わるだけだと、iPhone は拾い直さないらしい）ので、
+  // 拾われそうな所すべてに、その色を毎フレーム直接書き込む：画面のいちばん上に貼り付けた細い帯（#statusbg）・#app・html・body・theme-color
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  const statusBg = document.createElement("div"); statusBg.id = "statusbg"; document.body.appendChild(statusBg); // いちばん前面（iPhone が時計〜電池の部分の色に使う）
+  const tintProbe = document.createElement("div"); tintProbe.className = "tintprobe"; appEl.appendChild(tintProbe);
+  let statusT = 0;
+  function followStatusColor() {
+    const until = performance.now() + 900, id = ++statusT;
+    const step = () => {
+      if (id !== statusT) return;
+      let c = getComputedStyle(tintProbe).backgroundColor; // main.css の色（帯と同じ進み方）
+      const m = c.match(/^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)/); // 「color(srgb …)」は rgb() に直す（theme-color で確実に効くように）
+      if (m) c = `rgb(${m.slice(1, 4).map(v => Math.round(v * 255)).join(", ")})`;
+      for (const el of [statusBg, document.documentElement, document.body]) el.style.backgroundColor = c;
+      if (themeMeta) themeMeta.setAttribute("content", c);
+      if (performance.now() < until) requestAnimationFrame(step);
+      else for (const ms of [250, 1200]) setTimeout(() => { // 終わったあと、少しおいて最後の色を打ち直す（iPhone が途中の色のまま止まることがあった：紹介の青が次の問題でも残る）
+        if (id !== statusT || !themeMeta) return;
+        const mm = c.match(/(\d+), (\d+), (\d+)/);
+        if (mm) themeMeta.setAttribute("content", `rgb(${mm[1]}, ${mm[2]}, ${Math.max(0, mm[3] - 1)})`);
+        requestAnimationFrame(() => { if (id === statusT) { themeMeta.setAttribute("content", c); for (const el of [statusBg, document.documentElement, document.body]) el.style.backgroundColor = c; } });
+      }, ms);
+    };
+    requestAnimationFrame(step);
+  }
+  function updateUI0() {
+    saveScroll();
+    for (const nb of appEl.querySelectorAll(":scope > nav.tabbar")) nb.remove();
+    bar.innerHTML = ""; stats.innerHTML = ""; sub.innerHTML = ""; top.innerHTML = "";
+    card.hidden = true; card.innerHTML = "";
+    updateScale();
+    if (mode === "title" && !S.tut && !S.answers) mode = "tutorial";
+    if (mode === "tutorial") return tutorialScreen();
+    if (mode === "title") return titleScreen();
+    if (mode === "testsetup") return testSetupScreen();
+    if (mode === "testresult") return testResultScreen();
+    if (mode === "data") return dataScreen();
+    if (mode === "sources") return sourcesScreen();
+    if (mode === "more") return moreScreen();
+    if (mode === "unitdone") return unitDoneScreen();
+    if (mode === "sessionend") return sessionEndScreen();
+    if (!q) return;
+    stats.innerHTML = mode === "test" ? `<span class="chip">テスト <b>${test.i + 1}</b> / ${test.items.length}</span>` : statChips();
+    if (q.kind === "addr") { bar.appendChild(homeBtn()); return exUI(); }
+    if (q.kind === "route") { bar.appendChild(homeBtn()); return rtUI(); }
+    if (q.kind === "fac") { bar.appendChild(homeBtn()); return fxUI(); }
+    const it = q.it, kl = KIND[it.kind].label;
+    bar.appendChild(homeBtn());
+
+    if (q.kind === "present") {
+      // 「新しい〇〇」を上に、名前はその下に中央揃えで1行（長い名前は文字を小さくして収める。fitPrompt）
+      top.innerHTML = `<span class="tag">新しい${kl}</span><div class="pname"><span class="big">${presentName(it)}</span>${refText(it) ? `<span class="ref">${esc(refText(it))}</span>` : ""}</div>`;
+      sub.innerHTML = esc(whereNote(it));
+      // 読みの行は出さない（情報を減らし、地図を広く見せる。2026-12-08 開発者の希望）
+      bar.appendChild(row(btn("解説", "ghost", explain), mapBtn(), btn("次へ", "primary next", finishPresent)));
+      bar.appendChild(menuRow(knewBtn()));
+      return;
+    }
+    if (q.kind === "choice") {
+      if (!q.answered) {
+        top.innerHTML = `<span class="tag">${kl}</span> ${KIND[it.kind].this}の<span class="big">名前</span>は？`;
+        sub.innerHTML = (it.kind === "x" ? esc(it.roadNames.join("・")) + "の上" : it.kind === "exit" ? esc(it.station) + "駅の出口" : it.kind === "facility" ? esc(it.use) : "") + yomiChip(it);
+        const box = document.createElement("div"); box.className = "choices";
+        q.opts.forEach((o, i) => box.appendChild(btn(`${numTag(i)}${esc(o.name)}`, "", () => answerChoice(o))));
+        bar.appendChild(box);
+        bar.appendChild(q.drill ? menuRow() : menuRow(knewBtn()));
+      } else {
+        top.innerHTML = (q.ok ? `<span class="good">正解</span>　${esc(it.name)}` : `<span class="miss">ちがう</span>　正しくは ${esc(it.name)}`) + (refText(it) ? `<span class="ref">${esc(refText(it))}</span>` : "");
+        sub.innerHTML = q.drill ? "" : esc(whereNote(it)); // ドリルは路線などを出さない
+        const box = document.createElement("div"); box.className = "choices";
+        // 答え合わせのあと：選択肢を押すと、その地点へ地図がすっと動く（2026-12-08 開発者の希望）
+        q.opts.forEach(o => box.appendChild(btn(esc(o.name), o === it ? "right" : o === q.picked ? "wrong" : "", () => focusItem(o))));
+        bar.appendChild(box);
+        if (q.drill) { bar.appendChild(row(btn("次へ", "primary next", nextQuestion))); bar.appendChild(menuRow()); return; }
+        bar.appendChild(answeredRow(nextQuestion));
+        bar.appendChild(menuRow(knewBtn()));
+      }
+      return;
+    }
+    if (q.kind === "aspect") {
+      const what = q.aspect === "line" ? "に乗り入れている路線は？" : q.aspect === "use" ? "の用途は？" : "で交わる通りは？";
+      const nm = it.kind === "station" ? it.name + stLabel(it) : it.name;
+      if (!q.answered) {
+        top.innerHTML = q.aspect === "use" ? `<span class="tag">${kl}</span> この<span class="big">施設</span>${what}` : `<span class="tag">${kl}</span> <span class="big">${esc(nm)}</span>${what}`;
+        sub.innerHTML = q.aspect === "use" ? "地図の印の建物は何？　当てはまるものを選んで「答える」" : (q.aspect === "cross" ? `${esc(it.roadNames[0])}の上の交差点。` : "") + "当てはまるものをすべて選んで「答える」（1つとは限りません）";
+        const box = document.createElement("div"); box.className = "choices multi";
+        q.choices.forEach((c, i) => box.appendChild(btn(`${numTag(i)}${esc(c)}`, q.sel.includes(c) ? "on" : "", () => toggleAspect(c))));
+        bar.appendChild(box);
+        const go = btn("答える", "primary next", answerAspect); go.disabled = !q.sel.length;
+        bar.appendChild(row(go));
+        bar.appendChild(menuRow(knewBtn()));
+      } else {
+        top.innerHTML = q.ok ? `<span class="good">正解</span>　${esc(q.rights.join("・"))}` : `<span class="miss">ちがう</span>　正しくは ${esc(q.rights.join("・"))}`;
+        sub.innerHTML = q.aspect === "use" ? `${esc(nm)}：${esc(it.use)}` : `${esc(nm)}：${esc(q.correct.join("・"))}`;
+        const box = document.createElement("div"); box.className = "choices";
+        // 当てはまるもの：緑（選び忘れたものは点線の枠）。当てはまらないのに選んだもの：赤
+        q.choices.forEach(c => { const r = q.correct.includes(c), on = q.sel.includes(c); const b = btn(esc(c), r ? "right" + (on ? "" : " missed") : on ? "wrong" : "", () => {}); b.disabled = true; box.appendChild(b); });
+        bar.appendChild(box);
+        bar.appendChild(answeredRow(nextQuestion));
+        bar.appendChild(menuRow(knewBtn()));
+      }
+      return;
+    }
+    if (q.kind === "input") {
+      if (!q.answered) {
+        top.innerHTML = `<span class="tag">${kl}</span> ${KIND[it.kind].this}の<span class="big">名前</span>は？`;
+        sub.innerHTML = (it.kind === "x" ? esc(it.roadNames.join("・")) + "の上　" : it.kind === "exit" ? esc(it.station) + "駅の出口　" : "") + yomiChip(it) + (q.hintUsed ? `<span class="hint-shown">${esc(hintText(it))}</span>` : "");
+        if (q.claimedQ) sub.innerHTML += `<span class="hint-shown">「知ってる」の確かめ</span>`;
+        if (q.test) { const tb = document.createElement("div"); tb.className = "timer"; tb.innerHTML = "<i></i>"; bar.appendChild(tb); }
+        const box = inputBox((text, o) => answerInput(text, o));
+        bar.appendChild(box);
+        updateHint = () => { sub.innerHTML = (it.kind === "x" ? esc(it.roadNames.join("・")) + "の上　" : it.kind === "exit" ? esc(it.station) + "駅の出口　" : "") + yomiChip(it) + (q.hintUsed ? `<span class="hint-shown">${esc(hintText(it))}</span>` : ""); };
+        const hb = (q.hintable || q.test) ? btn("ヒント", "ghost", () => { q.hintUsed = true; updateHint(); const f = document.querySelector("#bar input.answer"); if (f) f.focus({ preventScroll: true }); }) : null;
+        if (q.test) bar.appendChild(row(hb, btn("テストをやめる", "ghost", () => { clearInterval(timer); mode = "title"; q = null; test = null; render(); updateUI(); })));
+        else bar.appendChild(menuRow(hb, knewBtn()));
+      } else {
+        const r = q.res;
+        const head = r.r === "exact" ? `<span class="good">完全正解</span>` : r.r === "norm" ? `<span class="good">正解</span>` : r.r === "close" ? `<span class="good">惜しい（正解扱い）</span>` : r.timeout ? `<span class="miss">時間切れ</span>` : r.giveup ? `<span class="miss">わからない</span>` : `<span class="miss">ちがう</span>`;
+        top.innerHTML = `${head}　${esc(it.name)}` + (refText(it) ? `<span class="ref">${esc(refText(it))}</span>` : "");
+        let s = q.text ? `あなたの答え：「${esc(q.text)}」` : "";
+        if (r.r === "close") s += "　1文字ちがい";
+        if (r.byYomi) { const rs = readingsOf(it), used = rs[r.yomiIdx]; s += "　読みで正解"; if (used && !PLAIN_KIND.has(used.kind) && rs[0] && PLAIN_KIND.has(rs[0].kind)) s += `（正式な読みは「${esc(rs[0].kana)}」）`; }
+        if (r.other) s += `<br>「${esc(r.other.name)}」は別の${esc(KIND[r.other.kind].label)}です（地図に赤で表示）`;
+        if (r.ambiguous) s += `<br>「${esc(r.ambiguous.name)}」とも1文字ちがいのため、正解にしていません`;
+        if (q.hintUsed) s += "　（ヒントあり）";
+        sub.innerHTML = s + `<br>${esc(whereNote(it))}`;
+        if (q.test) { bar.appendChild(row(btn("解説", "ghost", explain), mapBtn(), btn(test.i + 1 >= test.items.length ? "結果を見る" : "次へ", "primary next", testNext))); return; }
+        bar.appendChild(yomiLine(it));
+        bar.appendChild(answeredRow(nextQuestion));
+        bar.appendChild(menuRow(knewBtn()));
+      }
+      return;
+    }
+    if (q.kind === "place") {
+      if (!q.answered) {
+        top.innerHTML = `<span class="tag">${kl}</span> <span class="big">${it.kind === "exit" ? esc(it.station) + "駅 " : ""}${esc(it.name)}${esc(stLabel(it))}</span>はどこ？`;
+        sub.innerHTML = q.noWards ? `${it.kind === "station" ? "駅の位置に" : ""}ピンをドラッグするか、タップして置き直してください` : (it.kind === "x" ? `${esc(it.roadNames.join("・"))}の上の交差点をタップ` : it.kind === "exit" ? `${esc(it.station)}駅の出口の位置をタップ` : it.kind === "facility" ? `${esc(it.use)}の位置を、白地図をタップして置く` : it.kind === "ic" ? `${esc(icRoutes(it))}の${esc(icType(it))}。位置をタップして置く` : `${it.stopLabel === "停留場" ? esc(it.name + stLabel(it)) : esc(stLabel(it))}の位置を、白地図をタップして置く`);
+        bar.appendChild(btn("ここに置く", "primary", answerPlace, !pin));
+        bar.appendChild(menuRow(knewBtn()));
+      } else {
+        const res = q.result, p = stOf(it).place, goal = C.place.sharp[it.kind] || 100;
+        const g = gradeOf(it, res.d);
+        top.innerHTML = `ずれ <span class="big ${g <= 1 ? "good" : "miss"}">${fmt(res.d)}</span>`;
+        let line1 = res.d < 20 ? "ほぼ真上" : `${res.dir}に ${fmt(res.d)} ずれた`;
+        if (res.prevLast != null) line1 += `　・　前回 ${fmt(res.prevLast)}${res.d < res.prevLast ? "　上達！" : ""}`;
+        const line2 = p.r <= goal ? `くっきり（ぼやけ ${fmt(p.r)}・自己ベスト ${fmt(p.best)}）` : `くっきりまで あと ${fmt(p.r - goal)}（ぼやけ ${res.prevR != null ? fmt(res.prevR) + " → " : ""}${fmt(p.r)}・自己ベスト ${fmt(p.best)}）`;
+        sub.innerHTML = `${line1}<br>${line2}<br>${esc(whereNote(it))}`;
+        bar.appendChild(answeredRow(nextQuestion));
+        bar.appendChild(menuRow(knewBtn()));
+      }
+    }
+  }
+
+  // ---------- タイトル・メニュー ----------
+  function sheet(html) {
+    card.hidden = false;
+    const s = document.createElement("div"); s.className = "sheet"; s.innerHTML = html;
+    card.appendChild(s); return s;
+  }
+  // ---------- メニュー：下のナビ（ホーム／練習／記録／設定） ----------
+  let nav = "home";
+  const backTitle = () => { mode = "title"; session = null; updateUI(); };
+  // 練習タブの選択（分野・絞り込みの種類・値）。端末に残す
+  const prac = () => (S.prac = S.prac || { field: "all", ft: null, fv: null });
+  // 描き直しても、横スクロールの位置と縦の位置を保つ
+  const keepScroll = {};
+  function saveScroll() {
+    if (!card.querySelector(".sheet.menu")) return;
+    keepScroll.card = keepScroll.skip ? 0 : card.scrollTop; keepScroll.skip = false;
+    for (const el of card.querySelectorAll("[data-keep]")) keepScroll[el.dataset.keep] = el.scrollLeft;
+  }
+  function restoreScroll() {
+    card.scrollTop = keepScroll.card || 0;
+    for (const el of card.querySelectorAll("[data-keep]")) el.scrollLeft = keepScroll[el.dataset.keep] || 0;
+  }
+  function titleScreen() {
+    const s = sheet(`<div class="navpage"></div>`);
+    s.classList.add("menu");
+    const pg = s.querySelector(".navpage");
+    if (nav === "practice") practicePage(pg);
+    else if (nav === "record") recordPage(pg);
+    else if (nav === "settings") settingsPage(pg);
+    else homePage(pg);
+    const nb = document.createElement("nav"); nb.className = "tabbar";
+    // アイコンは線で描いた SVG（文字の記号だと iPhone で絵文字になり、⚙ などが浮いていた）
+    const sv = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+    const ICON = {
+      home: sv('<path d="M3.5 11 12 4l8.5 7"/><path d="M5.5 9.5V20h13V9.5"/><path d="M10 20v-5.5h4V20"/>'),
+      practice: sv('<path d="M15.5 4.5l4 4L9 19H5v-4z"/><path d="M13.5 6.5l4 4"/>'),
+      record: sv('<path d="M12 3.8l2.5 5.2 5.6.7-4.1 3.9 1 5.6L12 16.5l-5 2.7 1-5.6-4.1-3.9 5.6-.7z"/>'),
+      settings: sv('<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7"/><circle cx="12" cy="12" r="6.3"/>'),
+    };
+    for (const [k, label] of [["home", "ホーム"], ["practice", "練習"], ["record", "記録"], ["settings", "設定"]])
+      nb.appendChild(btn(`<i>${ICON[k]}</i><span>${label}</span>`, "navbtn" + (nav === k ? " on" : ""), () => { if (nav !== k) { nav = k; keepScroll.skip = true; updateUI(); } }));
+    appEl.appendChild(nb); // #card の外に置く（#card はスクロールするので、その中だと一緒に動く）
+    requestAnimationFrame(restoreScroll);
+  }
+  // 単元のボタン（覚えた数つき）
+  function unitBtn(u, opt = {}) {
+    const st = unitStat(u), ns = opt.home && notStarted(u);
+    return btn(`<span>${esc(opt.full ? u.full : u.title)}${ns ? `<em class="notyet">まだ始めていません</em>` : ""}</span><small>覚えた ${st.mem} / ${st.n}${st.done ? "　✓" : ""}</small>`, "unit" + (st.done ? " done" : ""), () => startSession("unit", u));
+  }
+  const drillBest = u => ((S.drill || {})[u.fv] || {}).best;
+  const fmtSec = ms => (ms / 1000).toFixed(1) + "秒";
+  function drillBtn(u) {
+    const b = drillBest(u);
+    return btn(`<span>駅名ドリル<em class="drill-sub">駅名の4択 ${C.drill.len}問</em></span><small>${b ? `自己ベスト ${b.ok}/${b.n}・平均 ${fmtSec(b.avg)}` : "まだ記録なし"}</small>`, "unit drill", () => startSession("drill", u));
+  }
+  function drillMini(u) {
+    const b = drillBest(u);
+    return btn(`ドリル<small>${b ? `${b.ok}/${b.n}　${fmtSec(b.avg)}` : "記録なし"}</small>`, "drill-mini", () => startSession("drill", u));
+  }
+  // ホーム：「続きから」「復習」「直近の単元」の3つだけ
+  function homePage(pg) {
+    const mem = counts().mem, sk = streak(), R = reviewPool(), cu = continueUnit();
+    const first = !S.answers && !S.lastUnit;
+    pg.innerHTML = `
+      <h1>東京人への道</h1>
+      <div class="profile"><span>覚えた <b>${mem}</b> 地点</span>${sk ? `<span>連続 <b>${sk}</b> 日</span>` : ""}</div>
+      <div class="actions a-main"></div>
+      <p class="small center">${cu ? `${first ? "おすすめ" : "続きから"}：${esc(cu.full)}` : "前回の単元はありません（「練習」から選べます）"}<br>${R.n ? `復習の日が来た地点 ${R.n}` : "復習の日が来た地点はありません"}</p>
+      <h3>直近の単元</h3>
+      <div class="units recent"></div>
+      <h3>区の進み具合</h3>
+      <div class="rings hscroll" data-keep="rings"></div>
+      ${S.migrated ? `<p class="small">前の版の記録を ${S.migrated} 件引き継ぎました。</p>` : ""}`;
+    const am = pg.querySelector(".a-main");
+    const bc = btn(first && cu ? "はじめる" : "続きから", "primary", () => { if (cu) startSession("unit", cu); }); if (!cu) bc.disabled = true; am.appendChild(bc);
+    const br = btn(R.n ? `復習（${Math.min(UC.reviewLen, R.n)}問）` : "復習（なし）", "primary review" + (R.n ? "" : " empty"), () => { if (R.n) startSession("review"); }); if (!R.n) br.disabled = true; am.appendChild(br);
+    const ru = pg.querySelector(".recent"), list = recentUnits();
+    if (list.length) for (const u of list) ru.appendChild(unitBtn(u, { full: true, home: true }));
+    else ru.innerHTML = `<p class="small">まだありません。「練習」で分野と区などを選ぶと、ここに出ます。</p>`;
+    // 区の進捗リング：覚えた地点のある区（多い順）。まだどこもなければ新宿区
+    const rg = pg.querySelector(".rings");
+    let ws = AREA_NAMES.filter(w => !wardPrep(w)).map(w => { const its = wardItems(w); return { w, n: its.length, mem: its.filter(isMemorized).length }; });
+    const started = ws.filter(o => o.mem > 0).sort((a, b) => b.mem / b.n - a.mem / a.n);
+    ws = started.length ? started : ws.filter(o => o.w === RECOMMEND.fv);
+    for (const o of ws) {
+      const f = o.n ? o.mem / o.n : 0, R0 = 26, L = 2 * Math.PI * R0, done = o.mem === o.n;
+      const d = document.createElement("button"); d.type = "button"; d.className = "ring" + (done ? " done" : "");
+      d.innerHTML = `<svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="${R0}" class="rbg"/><circle cx="32" cy="32" r="${R0}" class="rfg" stroke-dasharray="${(L * f).toFixed(1)} ${L.toFixed(1)}" transform="rotate(-90 32 32)"/><text x="32" y="36" text-anchor="middle">${Math.floor(f * 100)}%</text></svg><span>${esc(w2short(o.w))}</span><small>${o.mem}/${o.n}</small>`;
+      d.addEventListener("click", () => { const P = prac(); P.field = "all"; P.ft = "ward"; P.fv = o.w; nav = "practice"; keepScroll.skip = true; save(); updateUI(); });
+      rg.appendChild(d);
+    }
+  }
+  const w2short = w => w;
+  // 練習：上に分野のタブ（横スクロール・上に固定）、その下に絞り込み、絞り込みを選ぶと単元の一覧。いちばん下にテスト
+  // 練習タブの「演習」：住所即答の段階（町名・丁目・番）と範囲（全域・区・市）を選んで始める
+  function exPracticeBody(P, body) {
+    P.exLv = P.exLv || 1; P.exArea = P.exArea || "all";
+    body.innerHTML = `<div class="ex-box"><h3>住所即答</h3><p class="small">住所が出たら、その場所を地図に置く。1問 ${C.ex.sec}秒・${C.ex.len}問。配車の住所を聞いて、すぐ場所が浮かぶように。<br>「覚えた」「見た」には数えません。</p></div>`;
+    const box = body.querySelector(".ex-box");
+    const lr = document.createElement("div"); lr.className = "ftrow";
+    for (const L of EX_LV) lr.appendChild(btn(`${esc(L.label)}<small>例：${esc(L.ex)}</small>`, "chip-btn small-chip ex-lv" + (P.exLv === L.id ? " on" : ""), () => { P.exLv = L.id; save(); updateUI(); }));
+    box.appendChild(lr);
+    if (P.exLv === 3) box.insertAdjacentHTML("beforeend", `<p class="small fnote">番は住居表示を実施している所だけ。号はまだありません（出典を確かめています）。</p>`);
+    const cities = ["all", ...AREA_NAMES];
+    const vr = document.createElement("div"); vr.className = "valrow hscroll"; vr.dataset.keep = "vals:ex";
+    for (const a of cities) {
+      const b = ((S.ex || {})[exKey(P.exLv, a)] || {}).best;
+      vr.appendChild(btn(`${esc(exAreaLabel(a))}<small>${b ? `${b.ok}/${b.n}` : "－"}</small>`, "chip-btn val" + (P.exArea === a ? " on" : ""), () => { P.exArea = a; save(); updateUI(); }));
+    }
+    box.appendChild(vr);
+    const b = ((S.ex || {})[exKey(P.exLv, P.exArea)] || {}).best;
+    const go = btn(`<span>始める<em class="drill-sub">${esc(EX_LV[P.exLv - 1].label)}・${esc(exAreaLabel(P.exArea))}・${C.ex.len}問</em></span><small>${b ? `自己ベスト ${b.ok}/${b.n}${b.ok < b.n ? `・ずれ平均 ${fmt(b.md)}` : ""}・平均 ${fmtSec(b.avg)}` : "まだ記録なし"}</small>`, "unit drill", () => startEx(P.exLv, P.exArea));
+    const ul = document.createElement("div"); ul.className = "units"; ul.appendChild(go); box.appendChild(ul);
+    loadAddr(); // 先に読み込んでおく
+    // 経路選択
+    P.rtArea = P.rtArea || "all"; if (P.rtHint == null) P.rtHint = true;
+    body.insertAdjacentHTML("beforeend", `<div class="ex-box rt-box"><h3>経路選択</h3><p class="small">目的地に向かって走る車が、交差点の手前で止まる。いちばん近道になる方へ。1問＝交差点 ${C.route.steps}つ・${C.route.len}問。外したら遠回りした距離を足していきます。<br>道は国道・都道クラスだけ。一方通行と、地図データにある右折禁止などを守った最短で判定します。</p></div>`);
+    const rb = body.querySelector(".rt-box");
+    const rv = document.createElement("div"); rv.className = "valrow hscroll"; rv.dataset.keep = "vals:rt";
+    for (const a of cities) {
+      const b2 = ((S.rt || {})[a] || {}).best;
+      rv.appendChild(btn(`${esc(exAreaLabel(a))}<small>${b2 ? `${b2.ok}/${b2.n}` : "－"}</small>`, "chip-btn val" + (P.rtArea === a ? " on" : ""), () => { P.rtArea = a; save(); updateUI(); }));
+    }
+    rb.appendChild(rv);
+    const hr = document.createElement("div"); hr.className = "ftrow";
+    hr.appendChild(btn(`目的地の印と方角：${P.rtHint ? "出す" : "出さない"}`, "ghost tiny deep-toggle" + (P.rtHint ? " on" : ""), () => { P.rtHint = !P.rtHint; save(); updateUI(); }));
+    rb.appendChild(hr);
+    const b3 = ((S.rt || {})[P.rtArea] || {}).best;
+    const go2 = btn(`<span>始める<em class="drill-sub">${esc(exAreaLabel(P.rtArea))}・${C.route.len}問</em></span><small>${b3 ? `自己ベスト ${b3.ok}/${b3.n}・${b3.extra ? "+" + fmt(b3.extra) : "遠回りなし"}` : "まだ記録なし"}</small>`, "unit drill", () => startRoute(P.rtArea, P.rtHint));
+    const ul2 = document.createElement("div"); ul2.className = "units"; ul2.appendChild(go2); rb.appendChild(ul2);
+    loadRoute();
+    // 住所から施設（やりこみ）
+    P.fxArea = P.fxArea || "all";
+    body.insertAdjacentHTML("beforeend", `<div class="ex-box fx-box"><h3>住所から施設 <small class="deep-tag">やりこみ</small></h3><p class="small">住所を見て、そこにある施設を4択で。ホテル・病院・学校・役所・大使館・寺社・観光地・公園・名前のあるビルなど（店・飲食店は除く）。${C.ex.len}問。<br>住所は分かる所まで（番地のデータがない施設は丁目まで）。</p></div>`);
+    const fb2 = body.querySelector(".fx-box");
+    const fv2 = document.createElement("div"); fv2.className = "valrow hscroll"; fv2.dataset.keep = "vals:fx";
+    for (const a of cities) {
+      const b4 = ((S.fx || {})[a] || {}).best;
+      fv2.appendChild(btn(`${esc(exAreaLabel(a))}<small>${b4 ? `${b4.ok}/${b4.n}` : "－"}</small>`, "chip-btn val" + (P.fxArea === a ? " on" : ""), () => { P.fxArea = a; save(); updateUI(); }));
+    }
+    fb2.appendChild(fv2);
+    const b5 = ((S.fx || {})[P.fxArea] || {}).best;
+    const go3 = btn(`<span>始める<em class="drill-sub">${esc(exAreaLabel(P.fxArea))}・${C.ex.len}問</em></span><small>${b5 ? `自己ベスト ${b5.ok}/${b5.n}・平均 ${fmtSec(b5.avg)}` : "まだ記録なし"}</small>`, "unit drill", () => startFx(P.fxArea));
+    const ul3 = document.createElement("div"); ul3.className = "units"; ul3.appendChild(go3); fb2.appendChild(ul3);
+  }
+  function practicePage(pg) {
+    const P = prac();
+    pg.innerHTML = `<div class="fieldbar hscroll" data-keep="fields"></div><div class="pbody"></div>`;
+    const fb = pg.querySelector(".fieldbar"), body = pg.querySelector(".pbody");
+    for (const F of FIELDS) fb.appendChild(btn(esc(F.label), "chip-btn" + (P.field === F.id ? " on" : "") + (F.prep ? " prep" : ""), () => {
+      if (P.field === F.id) return;
+      P.field = F.id; const fs = F.filters || [];
+      if (!fs.includes(P.ft)) { P.ft = fs.includes("all") ? "all" : F.id === "station" ? "line" : null; P.fv = P.ft === "all" ? "all" : null; }
+      save(); updateUI();
+    }));
+    // 演習（分野とは別の軸。2026-12-10）
+    fb.appendChild(btn("演習", "chip-btn ex-chip" + (P.field === "ex" ? " on" : ""), () => { if (P.field !== "ex") { P.field = "ex"; save(); updateUI(); } }));
+    if (P.field === "ex") return exPracticeBody(P, body);
+    const F = FIELD_BY[P.field] || FIELDS[0];
+    if (!F.prep && !(F.filters || []).includes(P.ft)) { P.ft = F.filters.includes("all") ? "all" : F.filters.length === 1 ? F.filters[0] : null; P.fv = P.ft === "all" ? "all" : null; }
+    if (F.prep) {
+      body.innerHTML = `<div class="prep-box"><b>${esc(F.label)}は準備中です</b><p class="small">データを整えています。できしだい、ここから選べるようになります。</p></div>`;
+    } else {
+      if (F.note) body.insertAdjacentHTML("beforeend", `<p class="small fnote">${esc(F.note)}</p>`);
+      // 絞り込みの種類（全域・区・駅まわり。交差点は道路・区）
+      const ftRow = document.createElement("div"); ftRow.className = "ftrow";
+      for (const ft of F.filters) ftRow.appendChild(btn(FILTER_LABEL[ft], "chip-btn small-chip" + (P.ft === ft ? " on" : ""), () => { P.ft = ft; P.fv = ft === "all" ? "all" : null; save(); updateUI(); }));
+      body.appendChild(ftRow);
+      // 値のチップ（区・駅まわり・道路）。小さく進み具合を添える。覚え終わったものと準備中は末尾に淡く
+      const lineList = P.field === "station" && P.ft === "line";
+      if (P.ft && P.ft !== "all" && !lineList) {
+        const vals = P.ft === "ward" ? AREA_NAMES : P.ft === "town" ? TOWNS.map(t => t.sid) : P.ft === "line" ? LINE_ORDER : ROADS.map(r => r.id);
+        const rows = vals.map(v => {
+          const items = filterItems(P.ft, v).filter(F.has).filter(usable), mem = items.filter(isMemorized).length;
+          return { v, n: items.length, mem, done: items.length > 0 && mem === items.length, prep: !items.length };
+        });
+        const order = r => r.prep ? 2 : r.done ? 1 : 0;
+        rows.sort((a, b) => order(a) - order(b));
+        const vr = document.createElement("div"); vr.className = "valrow hscroll"; vr.dataset.keep = "vals:" + P.field + ":" + P.ft;
+        for (const r of rows) {
+          const label = `${esc(P.ft === "town" ? TOWN_BY[r.v].name + "駅" : fvLabel(P.ft, r.v))}<small>${r.prep ? "準備中" : `${r.mem}/${r.n}`}</small>`;
+          vr.appendChild(btn(label, "chip-btn val" + (P.fv === r.v ? " on" : "") + (r.prep ? " prep" : r.done ? " done" : ""), () => {
+            if (r.prep) { toast(`${esc(fvLabel(P.ft, r.v))}の${esc(F.label)}は準備中です`, "", 0); return; }
+            P.fv = r.v; save(); updateUI();
+          }));
+        }
+        body.appendChild(vr);
+      }
+      // 単元の一覧：絞り込みを選んでから出す
+      if (lineList) {
+        // 路線の一覧：路線1本＝1行（左が学ぶ単元、右が駅名ドリル）。並びは LINE_ORDER（乗り入れの多い駅・都心の路線から）
+        const ul = document.createElement("div"); ul.className = "units lines";
+        for (const l of LINE_ORDER) {
+          const us = unitsFor("station", "line", l), u = us.find(v => !v.drill), d = us.find(v => v.drill);
+          if (!u) continue;
+          const r = document.createElement("div"); r.className = "linerow";
+          r.appendChild(unitBtn(u));
+          if (d) r.appendChild(drillMini(d));
+          ul.appendChild(r);
+        }
+        body.appendChild(ul);
+      } else if (P.ft && P.fv) {
+        const all = unitsFor(F.id, P.ft, P.fv), us = all.filter(u => !u.drill && !u.deep), deepU = all.filter(u => u.deep), drill = all.find(u => u.drill);
+        const ul = document.createElement("div"); ul.className = "units";
+        if (drill) ul.appendChild(drillBtn(drill));
+        if (us.length) for (const u of [...us.filter(u => !unitDone(u)), ...us.filter(unitDone)]) ul.appendChild(unitBtn(u));
+        else ul.innerHTML = `<p class="small">この絞り込みには、まだ地点がありません。</p>`;
+        // やりこみ（既定は出さない）。主要駅の番号出口が先頭（unitsFor の並び）
+        if (deepU.length && deepOn()) { ul.insertAdjacentHTML("beforeend", `<h4 class="deep-h">やりこみ</h4>`); for (const u of deepU) ul.appendChild(unitBtn(u)); }
+        body.appendChild(ul);
+      } else body.insertAdjacentHTML("beforeend", `<p class="small hint">${P.field === "x" ? "道路か区で絞り込むと、単元が出ます。" : "絞り込みを選ぶと、単元が出ます。"}</p>`);
+    }
+    // テスト：右寄せの小さいボタン（単元が並んだときは一覧の下、並ばないときは絞り込みのすぐ下）
+    const tb = document.createElement("div"); tb.className = "a-test";
+    // やりこみ（駅の番号出口など）を含めるか。既定はオフ（2026-12-08）。オンのあいだは単元の一覧・復習・テストにも混ぜる
+    tb.appendChild(btn(`やりこみを含める：${deepOn() ? "オン" : "オフ"}`, "ghost tiny deep-toggle" + (deepOn() ? " on" : ""), () => { P.deep = !P.deep; save(); updateUI(); }));
+    tb.appendChild(btn("テスト ›", "ghost tiny", () => { mode = "testsetup"; updateUI(); }));
+    pg.appendChild(tb);
+  }
+  // 記録：覚えた地点の数・区の制覇の進み具合・称号・テストの結果
+  function recordPage(pg) {
+    const c = counts(), sk = streak();
+    const wards = AREA_NAMES.filter(w => !wardPrep(w));
+    pg.innerHTML = `
+      <h2>記録</h2>
+      <div class="progress">覚えた <b>${c.mem}</b> / ${c.all} 地点${sk ? `<span>連続 ${sk} 日</span>` : ""}
+        <span>駅 ${c.by.station.mem}/${c.by.station.all}・交差点 ${c.by.x.mem}/${c.by.x.all}・通り ${c.by.road.mem}/${c.by.road.all}・施設 ${c.by.facility.mem}/${c.by.facility.all}・出口 ${c.by.exit.mem}/${c.by.exit.all}・IC・JCT ${c.by.ic.mem}/${c.by.ic.all}　見た ${c.seen}</span>
+        <span>やりこみ（駅の番号出口など。制覇・称号には数えない）覚えた ${c.deep.mem} / ${c.deep.all}</span></div>
+      <h3>区の制覇</h3>
+      <p class="small">その区の全地点（すべての分野）を覚えると制覇。制覇 ${wards.filter(wardDone).length} / ${wards.length}</p>
+      <div class="wardprog"></div>
+      <h3>称号</h3>
+      <div class="titles"></div>
+      <h3>駅名ドリルの自己ベスト</h3>
+      <div class="drills"></div>
+      <h3>住所即答の自己ベスト</h3>
+      <div class="exrec"></div>
+      <h3>住所から施設の自己ベスト</h3>
+      <div class="fxrec"></div>
+      <h3>経路選択の自己ベスト</h3>
+      <div class="rtrec"></div>
+      <h3>テストの結果</h3>
+      <div class="tests"></div>`;
+    const fxr = Object.entries(S.fx || {}).filter(([, r]) => r.best);
+    pg.querySelector(".fxrec").innerHTML = fxr.length ? `<ul class="testlog">${fxr.map(([a, r]) => `<li><span>${esc(r.best.at || "")}</span><span>${esc(exAreaLabel(a))}</span><b>${r.best.ok}/${r.best.n}　${fmtSec(r.best.avg)}</b></li>`).join("")}</ul>` : `<p class="small">まだありません。「練習」の「演習」から。</p>`;
+    const rtr = Object.entries(S.rt || {}).filter(([, r]) => r.best);
+    pg.querySelector(".rtrec").innerHTML = rtr.length ? `<ul class="testlog">${rtr.map(([a, r]) => `<li><span>${esc(r.best.at || "")}</span><span>${esc(exAreaLabel(a))}</span><b>${r.best.ok}/${r.best.n}　${r.best.extra ? "+" + fmt(r.best.extra) : "遠回りなし"}</b></li>`).join("")}</ul>` : `<p class="small">まだありません。「練習」の「演習」から。</p>`;
+    const er = Object.entries(S.ex || {}).filter(([, r]) => r.best).sort((a, b) => a[0] < b[0] ? -1 : 1);
+    pg.querySelector(".exrec").innerHTML = er.length ? `<ul class="testlog">${er.map(([k, r]) => { const [lv, area] = k.split("|"); return `<li><span>${esc(r.best.at || "")}</span><span>${esc(EX_LV[lv - 1].label)}・${esc(exAreaLabel(area))}</span><b>${r.best.ok}/${r.best.n}${r.best.ok < r.best.n ? `　ずれ ${fmt(r.best.md)}` : ""}　${fmtSec(r.best.avg)}</b></li>`; }).join("")}</ul>` : `<p class="small">まだありません。「練習」の「演習」から。</p>`;
+    const drOrder = k => AREA_NAMES.includes(k) ? AREA_NAMES.indexOf(k) : 1000 + LINE_ORDER.indexOf(k);
+    const dl = pg.querySelector(".drills"), dr = Object.entries(S.drill || {}).filter(([, r]) => r.best);
+    dl.innerHTML = dr.length ? `<ul class="testlog">${dr.sort((a, b) => drOrder(a[0]) - drOrder(b[0])).map(([w, r]) => `<li><span>${esc(r.best.at || "")}</span><span>${esc(w)}</span><b>${r.best.ok}/${r.best.n}　${fmtSec(r.best.avg)}</b></li>`).join("")}</ul>` : `<p class="small">まだありません。「練習」の「駅」で区を選ぶと、先頭に駅名ドリルがあります。</p>`;
+    // 区の一覧は3つに分ける：制覇済み／進行中／未着手（未着手は畳む）
+    const wp = pg.querySelector(".wardprog");
+    const wrow = w => {
+      const its = wardItems(w), mem = its.filter(isMemorized).length, done = mem === its.length;
+      return `<div class="wp${done ? " done" : ""}"><span>${esc(w)}</span><i><b style="width:${(100 * mem / its.length).toFixed(1)}%"></b></i><small>${done ? "制覇" : `${mem}/${its.length}`}</small></div>`;
+    };
+    const memOf = w => wardItems(w).filter(isMemorized).length;
+    const gDone = wards.filter(wardDone), gGo = wards.filter(w => !wardDone(w) && memOf(w) > 0).sort((a, b) => memOf(b) / wardItems(b).length - memOf(a) / wardItems(a).length), gNo = wards.filter(w => memOf(w) === 0);
+    if (gDone.length) wp.insertAdjacentHTML("beforeend", `<h4>制覇済み（${gDone.length}）</h4>${gDone.map(wrow).join("")}`);
+    if (gGo.length) wp.insertAdjacentHTML("beforeend", `<h4>進行中（${gGo.length}）</h4>${gGo.map(wrow).join("")}`);
+    if (gNo.length) wp.insertAdjacentHTML("beforeend", `<details class="wpno"><summary>未着手（${gNo.length}）</summary>${gNo.map(wrow).join("")}</details>`);
+    // 称号：取ったものを並べる（押すと名前の横に出す称号にする）。まだのものは畳む
+    const td = pg.querySelector(".titles");
+    const got = TITLE_DEFS.filter(t => S.titles[t.id]), yet = TITLE_DEFS.filter(t => !S.titles[t.id]);
+    if (got.length) {
+      const gl = document.createElement("div"); gl.className = "title-list";
+      // 称号の下に今の値を添える（取ったあとに覚えた地点が復習で戻ることもあるので、記録の数と食い違って見えないように）
+      for (const t of got) { const [a, n] = t.cur(); const d = document.createElement("div"); d.className = "title-chip"; d.title = t.desc; d.innerHTML = `<b>${esc(t.name)}</b><small>現在 ${a}/${n}</small>`; gl.appendChild(d); }
+      td.appendChild(gl);
+    } else td.insertAdjacentHTML("beforeend", `<p class="small">まだありません。区の全地点を覚えると「〇〇区制覇」がつきます。</p>`);
+    const dt = document.createElement("details"); dt.className = "yet";
+    const li = t => { const [a, n] = t.cur(); return `<li><b>${esc(t.name)}</b>　${esc(t.desc)}<span class="cur">現在 ${a}/${n}</span>${titlePrep(t) ? "（準備中の区を含む）" : ""}</li>`; };
+    const anyPrep = yet.some(titlePrep);
+    dt.innerHTML = `<summary>まだの称号（${yet.length}）</summary>${anyPrep ? `<p class="prep-note">「準備中の区を含む」称号は、その区の地点がそろってから取れます。</p>` : ""}<ul>${yet.map(li).join("")}</ul>`;
+    td.appendChild(dt);
+    const tl = pg.querySelector(".tests"), ts = (S.tests || []).slice(-10).reverse();
+    if (ts.length) tl.innerHTML = `<ul class="testlog">${ts.map(t => {
+      const ok = (t.exact || 0) + (t.norm || 0) + (t.close || 0), r = t.range || {};
+      const rl = r.type === "road" ? `道路：${(RBY[r.road] || {}).name || r.road}` : r.type === "ward" ? `区：${r.ward}` : "ランダム";
+      return `<li><span>${esc(String(t.at || "").slice(0, 10))}</span><span>${esc(rl)}</span><b>${ok} / ${t.n}</b></li>`;
+    }).join("")}</ul>`;
+    else tl.innerHTML = `<p class="small">まだありません。テストは「練習」のいちばん下から。</p>`;
+  }
+  // 設定
+  function settingsPage(pg) {
+    pg.innerHTML = `<h2>設定</h2>
+      <div class="actions"></div>
+      <details class="old"><summary>前の版（しばらく残します）</summary>
+        <a href="../p0.html">駅（39駅）</a>　<a href="../p1/index.html">道路</a>　<a href="../p3/index.html">交差点</a></details>`;
+    const act = pg.querySelector(".actions");
+    act.appendChild(btn(`最初から入力で出題（地理に詳しい人向け）：${S.settings.startAt4 ? "オン" : "オフ"}`, "ghost wide" + (S.settings.startAt4 ? " on" : ""), () => { S.settings.startAt4 = !S.settings.startAt4; save(); updateUI(); }));
+    act.appendChild(btn(`効果音（正解・不正解）：${S.settings.seOff ? "オフ" : "オン"}`, "ghost wide" + (S.settings.seOff ? "" : " on"), () => { S.settings.seOff = !S.settings.seOff; save(); updateUI(); if (!S.settings.seOff) playSE("ok"); }));
+    act.appendChild(btn("記録の書き出し・読み込み", "ghost wide", () => { mode = "data"; updateUI(); }));
+    // 版（index.html の ?v=。スマホに最新が届いているかの確かめ用）
+    const vm = (document.querySelector('script[src*="game.js?v="]') || {}).src || "";
+    act.insertAdjacentHTML("afterend", `<p class="small center">版 ${esc((vm.match(/v=([^&]+)/) || [])[1] || "?")}${PHONE_TEST ? "（スマホ確認用の記録）" : ""}</p>`);
+    act.appendChild(btn("遊び方をもう一度見る", "ghost wide", () => { mode = "tutorial"; updateUI(); }));
+    act.appendChild(btn("地図・名称データの出典", "ghost wide", () => { mode = "sources"; updateUI(); }));
+    if (S.answers) act.appendChild(btn("最初からやり直す（記録を消す）", "ghost wide", e => {
+      if (!armed(e.currentTarget, "もう一度押すと、記録を消して最初からやり直します")) return;
+      const keep = { yomiAdd: S.yomiAdd, settings: S.settings };
+      S = freshState(); Object.assign(S, keep); fixNew(S); session = null; save(); updateUI();
+    }));
+  }
+  // 初回のチュートリアル：はじめて開いたときに1回だけ（設定から見直せる）。段階の説明はここに置く
+  function tutorialScreen() {
+    const s = sheet(`
+      <h2>遊び方</h2>
+      <p class="small">地図の上の地点（駅・交差点・通り・建物）を、1つずつ覚えていきます。</p>
+      <ol class="tut">
+        <li><b>見る</b>　はじめての地点は、地図で名前と位置を見せます（青い帯）</li>
+        <li><b>4択</b>　地図の印の名前を、4つから選びます</li>
+        <li><b>置く</b>　「〇〇はどこ？」で、地図に印を置きます。ずれた距離が出ます</li>
+        <li><b>名前を入力</b>　印の名前を入力します。ヒントなしで正解したら「覚えた」</li>
+      </ol>
+      <p class="small">地点ごとに、この順に段階が上がります。覚えた地点は、1・3・7・21日あけて「復習」に出ます。<br>単元は「練習」で、分野（道路名・駅など）と、区・駅まわりで絞って選べます。</p>
+      <div class="actions"></div>`);
+    s.querySelector(".actions").appendChild(btn("わかった", "primary", () => { S.tut = 1; save(); mode = "title"; updateUI(); }));
+  }
+  // 以前の「設定・記録」の画面は、下のナビの設定へ
+  function moreScreen() { mode = "title"; nav = "settings"; updateUI(); }
+  // 単元を終えたとき：祝って、同じ一覧の次の単元を1つだけ出す
+  function nextUnitAfter(u) {
+    const us = mainUnits(unitsFor(u.field, u.ft, u.fv)), i = us.findIndex(v => v.id === u.id);
+    return us.slice(i + 1).concat(us.slice(0, Math.max(0, i))).find(v => v.id !== u.id && !unitDone(v)) || null;
+  }
+  function unitDoneScreen() {
+    const u = session.unit, nx = nextUnitAfter(u), w = u.ft === "ward" ? u.fv : null;
+    const s = sheet(`
+      <div class="cheer">🎉</div>
+      <h2>単元クリア！</h2>
+      <div class="progress">${esc(u.full)}</div>
+      <p class="small">${u.items.length} 地点をすべて覚えました。覚えた地点は、間をあけて「復習」に出ます。</p>
+      ${w && wardDone(w) ? `<p class="cheer-ward"><b>${esc(w)}制覇！</b>　地図の${esc(w)}を、覚えた地点のまわりから塗りました</p>` : ""}
+      <div class="actions"></div>`);
+    const act = s.querySelector(".actions");
+    if (nx) act.appendChild(btn(`次の単元へ：${esc(nx.full)}`, "primary", () => startSession("unit", nx)));
+    act.appendChild(btn("メニュー", "ghost wide", backTitle));
+  }
+  // 区切りの問題数を終えたとき
+  function sessionEndScreen() {
+    const sk = streak();
+    if (session.type === "fac") {
+      const u = session.unit, n = session.n, avg = n ? session.ms / n : 0;
+      S.fx = S.fx || {}; const rec = S.fx[u.area] = S.fx[u.area] || {};
+      const prev = rec.best, better = n && (!prev || session.ok > prev.ok || (session.ok === prev.ok && avg < prev.avg));
+      if (!session.saved && n) { session.saved = true; rec.last = { ok: session.ok, n, avg, at: today() }; if (better) rec.best = { ok: session.ok, n, avg, at: today() }; save(); }
+      const s = sheet(`<h2>住所から施設　おわり</h2><div class="progress">${esc(exAreaLabel(u.area))}　正解 <b>${session.ok}</b> / ${n}　平均 <b>${fmtSec(avg)}</b></div>
+        <p class="small">${better ? "自己ベスト！" : rec.best ? `自己ベスト ${rec.best.ok}/${rec.best.n}・平均 ${fmtSec(rec.best.avg)}` : ""}</p><div class="actions"></div>`);
+      const act = s.querySelector(".actions");
+      act.appendChild(btn(`もう一度（${C.ex.len}問）`, "primary", () => startFx(u.area)));
+      act.appendChild(btn("メニュー", "ghost wide", backTitle));
+      return;
+    }
+    if (session.type === "route") {
+      const u = session.unit, steps = session.steps || 0, extra = session.extra || 0;
+      S.rt = S.rt || {}; const rec = S.rt[u.area] = S.rt[u.area] || {};
+      const prev = rec.best, better = steps && (!prev || session.ok > prev.ok || (session.ok === prev.ok && extra < prev.extra));
+      if (!session.saved && steps) { session.saved = true; rec.last = { ok: session.ok, n: steps, extra, at: today() }; if (better) rec.best = { ok: session.ok, n: steps, extra, at: today() }; save(); }
+      const s = sheet(`<h2>経路選択　おわり</h2><div class="progress">${esc(exAreaLabel(u.area))}　交差点 <b>${session.ok}</b> / ${steps} 正解<span>余計な距離 ${extra ? "+" + fmt(extra) : "なし"}</span></div>
+        <p class="small">${better ? "自己ベスト！" : rec.best ? `自己ベスト ${rec.best.ok}/${rec.best.n}・余計な距離 ${rec.best.extra ? "+" + fmt(rec.best.extra) : "なし"}` : ""}</p><div class="actions"></div>`);
+      const act = s.querySelector(".actions");
+      act.appendChild(btn(`もう一度（${C.route.len}問）`, "primary", () => startRoute(u.area, u.hint)));
+      act.appendChild(btn("メニュー", "ghost wide", backTitle));
+      return;
+    }
+    if (session.type === "ex") {
+      const u = session.unit, n = session.n, avg = n ? session.ms / n : 0, miss = n - session.ok, md = miss ? (session.dsum || 0) / miss : 0;
+      S.ex = S.ex || {}; const rec = S.ex[exKey(u.lv, u.area)] = S.ex[exKey(u.lv, u.area)] || {};
+      const prev = rec.best, better = !prev || session.ok > prev.ok || (session.ok === prev.ok && md < prev.md) || (session.ok === prev.ok && md === prev.md && avg < prev.avg);
+      if (!session.saved) { session.saved = true; rec.last = { ok: session.ok, n, avg, md, at: today() }; if (better) rec.best = { ok: session.ok, n, avg, md, at: today() }; save(); }
+      const s = sheet(`<h2>住所即答　おわり</h2><div class="progress">${esc(EX_LV[u.lv - 1].label)}・${esc(exAreaLabel(u.area))}　正解 <b>${session.ok}</b> / ${n}　平均 <b>${fmtSec(avg)}</b>${miss ? `<span>外したときのずれ 平均 ${fmt(md)}</span>` : ""}</div>
+        <p class="small">${better ? "自己ベスト！" : `自己ベスト ${rec.best.ok}/${rec.best.n}${rec.best.ok < rec.best.n ? `・ずれ平均 ${fmt(rec.best.md)}` : ""}・平均 ${fmtSec(rec.best.avg)}`}</p><div class="actions"></div>`);
+      const act = s.querySelector(".actions");
+      act.appendChild(btn(`もう一度（${C.ex.len}問）`, "primary", () => startEx(u.lv, u.area)));
+      act.appendChild(btn("メニュー", "ghost wide", backTitle));
+      return;
+    }
+    if (session.type === "drill") {
+      const u = session.unit, n = session.n, avg = n ? session.ms / n : 0;
+      S.drill = S.drill || {}; const rec = S.drill[u.fv] = S.drill[u.fv] || {};
+      const prev = rec.best, better = !prev || session.ok > prev.ok || (session.ok === prev.ok && avg < prev.avg);
+      if (!session.saved) { session.saved = true; rec.last = { ok: session.ok, n, avg, at: today() }; if (better) rec.best = { ok: session.ok, n, avg, at: today() }; save(); }
+      const s = sheet(`<h2>駅名ドリル　おわり</h2><div class="progress">${esc(u.fv)}　正解 <b>${session.ok}</b> / ${n}　平均 <b>${fmtSec(avg)}</b></div>
+        <p class="small">${better ? "自己ベスト！" : `自己ベスト ${rec.best.ok}/${rec.best.n}・平均 ${fmtSec(rec.best.avg)}`}</p><div class="actions"></div>`);
+      const act = s.querySelector(".actions");
+      act.appendChild(btn(`もう一度（${C.drill.len}問）`, "primary", () => startSession("drill", u)));
+      act.appendChild(btn("メニュー", "ghost wide", backTitle));
+      return;
+    }
+    if (session.type === "unit") {
+      const u = session.unit, st = unitStat(u);
+      const s = sheet(`<h2>ひと区切り</h2><div class="progress">${esc(u.full)}　覚えた <b>${st.mem}</b> / ${st.n}</div>
+        ${sk ? `<p class="small">連続 ${sk} 日</p>` : ""}<div class="actions"></div>`);
+      const act = s.querySelector(".actions");
+      act.appendChild(btn(`続ける（${UC.sessionLen}問）`, "primary", () => startSession("unit", u)));
+      act.appendChild(btn("メニュー", "ghost wide", backTitle));
+    } else {
+      const left = reviewPool().n;
+      const s = sheet(`<h2>復習　おわり</h2><div class="progress">${sk ? `連続 <b>${sk}</b> 日` : "おつかれさまでした"}</div>
+        <p class="small">${left ? `復習の日が来た地点が、あと ${left} あります。` : "復習の日が来た地点は、すべて答えました。"}</p><div class="actions"></div>`);
+      const act = s.querySelector(".actions");
+      if (left) act.appendChild(btn(`続けて復習（${Math.min(UC.reviewLen, left)}問）`, "primary", () => startSession("review")));
+      act.appendChild(btn("メニュー", "ghost wide", backTitle));
+    }
+  }
+  function testSetupScreen() {
+    const wardsWithItems = [...new Set(ITEMS.filter(it => isSeen(it) && placeable(it)).map(it => window.Explain.wardOf(it.lon, it.lat)).filter(Boolean))].sort();
+    const s = sheet(`
+      <h2>テスト</h2>
+      <p class="small">名前を入力して答えます。制限時間は1問 ${C.test.secKnown} 秒（覚えかけの地点は ${C.test.secLearning} 秒）。<br>出題は、これまでに見た地点から。外した地点は復習に回り、段階が戻ります。</p>
+      <label>範囲 <select id="t-range"><option value="random">ランダム</option>
+        ${ROADS.map(r => `<option value="road:${r.id}">道路：${esc(r.name)}</option>`).join("")}
+        ${wardsWithItems.map(w => `<option value="ward:${esc(w)}">区：${esc(w)}</option>`).join("")}</select></label>
+      <label>問題数 <select id="t-count"><option>10</option><option selected>${C.test.count}</option></select></label>
+      <div class="actions"></div>
+      ${S.tests.length ? `<p class="small">前回：${S.tests[S.tests.length - 1].exact + S.tests[S.tests.length - 1].norm + S.tests[S.tests.length - 1].close} / ${S.tests[S.tests.length - 1].n} 問正解</p>` : ""}`);
+    const act = s.querySelector(".actions");
+    act.appendChild(btn("はじめる", "primary", () => {
+      const v = s.querySelector("#t-range").value, n = +s.querySelector("#t-count").value;
+      const range = v === "random" ? { type: "random" } : v.startsWith("road:") ? { type: "road", road: v.slice(5) } : { type: "ward", ward: v.slice(5) };
+      startTest(range, n);
+    }));
+    act.appendChild(btn("戻る", "ghost wide", backTitle));
+  }
+  function testResultScreen() {
+    const rec = test.rec, ok = rec.filter(r => r.r !== "wrong").length;
+    const byKind = {};
+    for (const r of rec) { const k = IBY[r.id].kind; byKind[k] = byKind[k] || { n: 0, ok: 0 }; byKind[k].n++; if (r.r !== "wrong") byKind[k].ok++; }
+    const miss = rec.filter(r => r.r === "wrong").map(r => IBY[r.id]);
+    const avg = rec.reduce((s, r) => s + r.sec, 0) / Math.max(1, rec.length);
+    const s = sheet(`
+      <h2>テストの結果</h2>
+      <div class="progress"><b>${ok}</b> / ${rec.length} 問正解</div>
+      <p class="small">完全正解 ${rec.filter(r => r.r === "exact").length}・正解 ${rec.filter(r => r.r === "norm").length}・惜しい ${rec.filter(r => r.r === "close").length}・ちがう ${miss.length}
+        ${rec.some(r => r.hint) ? `（うちヒントあり ${rec.filter(r => r.hint).length}）` : ""}<br>1問の平均 ${avg.toFixed(1)} 秒</p>
+      <h3>種類ごと</h3><p class="small">${Object.entries(byKind).map(([k, v]) => `${KIND[k].label} ${v.ok}/${v.n}`).join("　")}</p>
+      ${miss.length ? `<h3>外した地点（復習に回しました）</h3><p class="small">${miss.map(it => esc(it.name)).join("・")}</p>` : ""}
+      <div class="actions"></div>`);
+    const act = s.querySelector(".actions");
+    act.appendChild(btn("もう一度", "primary", () => startTest(test.range, test.items.length)));
+    act.appendChild(btn("メニュー", "ghost wide", () => { mode = "title"; updateUI(); }));
+  }
+  function dataScreen() {
+    const json = JSON.stringify({ app: "tokyojin", kind: "record", v: 1, exportedAt: new Date().toISOString(), state: S });
+    const s = sheet(`
+      <h2>記録の書き出し・読み込み</h2>
+      <p class="small">記録はこの端末のブラウザの中にだけ保存されています。機種変更やブラウザのデータ削除に備えて、ときどき書き出してください。登録した読みも含まれます。</p>
+      <h3>書き出し</h3>
+      <textarea id="d-out" readonly rows="4"></textarea>
+      <div class="actions a1"></div>
+      <h3>読み込み</h3>
+      <textarea id="d-in" rows="4" placeholder="書き出した文字をここに貼り付け"></textarea>
+      <div class="actions a2"></div>`);
+    s.querySelector("#d-out").value = json;
+    const a1 = s.querySelector(".a1");
+    a1.appendChild(btn("コピー", "ghost wide", async () => {
+      try { await navigator.clipboard.writeText(json); toast("コピーしました", "", 0); } catch (e) { const t = s.querySelector("#d-out"); t.select(); toast("選択しました。コピーしてください", "", 0); }
+    }));
+    a1.appendChild(btn("ファイルに保存", "ghost wide", () => {
+      try {
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+        a.download = `tokyojin-record-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a); a.click(); a.remove();
+      } catch (e) { toast("保存できませんでした。コピーを使ってください", "", 0); }
+    }));
+    const a2 = s.querySelector(".a2");
+    a2.appendChild(btn("読み込む（今の記録は置き換わります）", "ghost wide", e => {
+      let o;
+      try { o = JSON.parse(s.querySelector("#d-in").value); } catch (err) { toast("読み込めませんでした（形式がちがいます）", "", 0); return; }
+      if (!o || o.app !== "tokyojin" || !o.state || o.state.v !== 1) { toast("このゲームの記録ではありません", "", 0); return; }
+      if (!armed(e.currentTarget, "もう一度押すと、今の記録を置き換えます")) return;
+      S = fixNew(fixYomi(o.state)); keyCache.clear(); save(); toast("読み込みました", "", 0); mode = "title"; updateUI();
+    }));
+    a2.appendChild(btn("戻る", "ghost wide", () => { mode = "title"; updateUI(); }));
+  }
+  function sourcesScreen() {
+    const s = sheet(`
+      <h2>地図・名称データの出典</h2>
+      <h3>地図・名称</h3>
+      <p class="small">道路・川・線路の形、駅・交差点・通りの名前と位置、一部の読み（name:ja-Hira）：<br>
+        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>。
+        <a href="https://opendatacommons.org/licenses/odbl/" target="_blank" rel="noopener">Open Database License（ODbL）</a> のもとで提供されているデータを加工して使っています（Overpass API で 2026年10〜11月に取得）。
+        このゲームに入っている名称一覧も、ODbL のもとで同じ扱いになります。</p>
+      <p class="small">区・市の範囲：「国土数値情報（行政区域データ）」（国土交通省）N03-20250101_13 を加工。</p>
+      <h3>読み・解説</h3>
+      <p class="small">駅・通りの読み、駅の所在地と乗り入れ路線、交差点の名前のもと：ウィキペディア日本語版の各記事（<a href="https://creativecommons.org/licenses/by-sa/4.0/deed.ja" target="_blank" rel="noopener">CC BY-SA 4.0</a>）。解説の中に、版を固定した記事へのリンクと、根拠にした文を出しています。名前のもとの一部は、区の公式サイトなど。</p>
+      <p class="small">町名の読み：<a href="https://www.post.japanpost.jp/zipcode/dl/kogaki-zip.html" target="_blank" rel="noopener">郵便番号データ（日本郵便）</a>の東京都の町域名の読み（2026年10月版）。交差点の名前を、読みの確かな町名・駅名・通り名と「丁目」「前」「入口」などの一般の語に分けられるときだけ、読みを組み立てています（分け方で読みが変わるときは組み立てません）。</p>
+      <p class="small">読みは、出典で確かめられたものだけを使っています（自治体の資料＞ウィキペディアの記事の冒頭＞OpenStreetMap の読みのタグ、の順）。確かめられない地点は「読み未確認」と表示し、ひらがなの答えを正解にしません。</p>
+      <h3>住所（演習の住所即答）</h3>
+      <p class="small">町丁目の範囲：「令和2年国勢調査 小地域（町丁・字等別）境界データ」（<a href="https://www.e-stat.go.jp/" target="_blank" rel="noopener">政府統計の総合窓口（e-Stat）</a>）を加工して作成。町名は下の位置参照情報の書き方にそろえています（令和2年より後に町名が変わった所を含む）。</p>
+      <p class="small">番の位置：「位置参照情報 街区レベル（2025年版）」（<a href="https://nlftp.mlit.go.jp/isj/" target="_blank" rel="noopener">位置参照情報ダウンロードサービス（国土交通省）</a>）を加工して作成。住居表示を実施している所だけ。番の範囲は、番の代表点のうちいちばん近いもので決めています（実際の街区の形ではありません）。</p>
+      <h3>施設（演習の住所から施設）</h3>
+      <p class="small">施設の名前・位置・番と号：© OpenStreetMap contributors（ODbL）を加工（Overpass API で 2026年12月に取得）。町丁目は施設の位置と上の町丁目の範囲から決めています。番・号は、地図データの住所の町丁目が位置と一致するときだけ出し、それ以外は丁目まで出しています。</p>
+      <h3>道路網（演習の経路選択）</h3>
+      <p class="small">道・一方通行・右折禁止などの規制：© OpenStreetMap contributors（ODbL）を加工（Overpass API で 2026年12月に取得）。国道・都道クラスの道（trunk〜tertiary）だけで、細い道は入っていません。規制は地図データにあるものだけで、すべてではありません。</p>
+      <h3>実際の地図</h3>
+      <p class="small">「地図」ボタンの地図：<a href="https://openfreemap.org/" target="_blank" rel="noopener">OpenFreeMap</a>、<a href="https://openmaptiles.org/" target="_blank" rel="noopener">© OpenMapTiles</a>、データは © OpenStreetMap contributors。表示に <a href="https://maplibre.org/" target="_blank" rel="noopener">MapLibre GL JS</a> を使っています。</p>
+      <div class="actions"></div>`);
+    s.querySelector(".actions").appendChild(btn("戻る", "ghost wide", () => { mode = "title"; updateUI(); }));
+  }
+
+  const toasts = $("toasts");
+  function toast(html, cls, delay) {
+    setTimeout(() => {
+      const el = document.createElement("div");
+      el.className = "toast " + (cls || ""); el.innerHTML = html;
+      toasts.appendChild(el);
+      setTimeout(() => el.remove(), 2700);
+    }, delay || 0);
+  }
+  window.addEventListener("keydown", e => {
+    if (!q || (mode !== "play" && mode !== "test")) return;
+    // 文字の入力中（答え・読みの登録）の Enter は、その欄で扱う
+    if (document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
+    if (e.key === "Enter") {
+      if (document.getElementById("explain")) return;
+      if (q.kind === "present") finishPresent();
+      else if (q.answered) (mode === "test" ? testNext : nextQuestion)();
+      else if (q.kind === "place") answerPlace();
+      else if (q.kind === "addr") answerAddr(false);
+      else if (q.kind === "route") { if (q.phase === "done") nextQuestion(); }
+      else if (q.kind === "aspect") answerAspect();
+    } else if (q.kind === "choice" && !q.answered && /^[1-4]$/.test(e.key)) answerChoice(q.opts[+e.key - 1]);
+    else if (q.kind === "fac" && !q.answered && /^[1-4]$/.test(e.key)) answerFx(q.opts[+e.key - 1]);
+    else if (q.kind === "route" && q.phase === "choose" && /^[1-6]$/.test(e.key) && q.opts[+e.key - 1]) rtPick(q.opts[+e.key - 1]);
+    else if (q.kind === "aspect" && !q.answered && /^[1-4]$/.test(e.key)) toggleAspect(q.choices[+e.key - 1]);
+  });
+
+  // ---------- 起動 ----------
+  onResize();
+  render();
+  updateUI();
+  save();
+
+  // 動作確認用
+  window.__main = {
+    ITEMS, IBY, S: () => S, makeAspect, answerAspect, FIELDS, unitsFor, unitById, wardItems, TITLE_DEFS, TOWNS, startSession, session: () => session, q: () => q, next: nextQuestion, start: startQuestion, make, answerChoice, answerInput, answerPlace, finishPresent, knewIt,
+    applyView: () => applyView(), startTest, testNext, setPin: xy => { pin = xy; q.moved = true; render(); updateUI(); }, view, render, updateUI, mode: () => mode, setMode: m => { mode = m; updateUI(); },
+  };
+})();

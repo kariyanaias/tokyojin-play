@@ -1,0 +1,335 @@
+/* 統合版の追加スタイル（基本は ../style.css・../p1/p1.css・../p3/x.css） */
+.road-hl { fill: none; vector-effect: non-scaling-stroke; stroke-linecap: round; stroke-linejoin: round; stroke-width: 6px; stroke: #c0392b; opacity: 0.85; }
+.road-hl.ask { stroke: var(--gold); stroke-width: 7px; }
+.road-hl.right { stroke: var(--good); }
+.road-hl.wrong { stroke: var(--miss); }
+.road-hl:not(.ask):not(.right):not(.wrong) { stroke: #8b8478; stroke-width: 4px; stroke-dasharray: 2 6; opacity: 0.8; }
+.sto { fill: var(--land); stroke: var(--ink); stroke-width: 2.2px; vector-effect: non-scaling-stroke; }
+.sto.ask { fill: var(--gold); }
+.sto.right { fill: var(--good); stroke: #fff; }
+.sto.wrong { fill: var(--miss); stroke: #fff; }
+.pin-ring.start { stroke-dasharray: 3 4; }
+
+#prompt .tag { font-size: 14px; color: var(--ink-soft); border: 1px solid var(--paper-deep); border-radius: 999px; padding: 2px 10px; vertical-align: middle; }
+.yomi-un { display: inline-block; font-size: 11px; color: var(--ink-soft); border: 1px dashed var(--ink-soft); border-radius: 6px; padding: 0 6px; margin-left: 6px; vertical-align: middle; }
+.hint-shown { display: inline-block; margin-left: 8px; font-size: 15px; letter-spacing: 0.15em; color: var(--ink); background: rgba(184, 138, 42, 0.18); border-radius: 6px; padding: 0 8px; }
+.yomi-line { font-size: 14px; color: var(--ink-soft); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: center; background: rgba(251, 248, 240, 0.92); border-radius: 10px; padding: 2px 10px; }
+button.ghost.tiny { font-size: 12px; padding: 4px 9px; border-radius: 9px; }
+
+.answer-box { width: 100%; max-width: 520px; display: flex; flex-direction: column; gap: 6px; }
+.answer-box .row { flex-wrap: nowrap; }
+input.answer, .yomi-edit input { flex: 1 1 auto; min-width: 0; font-family: var(--font); font-size: 18px; padding: 11px 14px; border-radius: 14px; border: 1.5px solid var(--ink-soft); background: var(--card); color: var(--ink); }
+.answer-box button.primary { min-width: 0; flex: 0 0 auto; padding: 11px 18px; }
+.yomi-edit input { font-size: 16px; padding: 8px 12px; }
+.suggest { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+.timer { width: 100%; max-width: 520px; height: 6px; border-radius: 3px; background: rgba(60, 45, 20, 0.12); overflow: hidden; }
+.timer i { display: block; height: 100%; width: 100%; background: var(--gold); transition: width 0.1s linear; }
+
+.sheet .progress { font-size: 20px; margin: 10px 0 6px; }
+.sheet .progress span { display: block; font-size: 13px; color: var(--ink-soft); margin-top: 2px; }
+.sheet .small { font-size: 13px; color: var(--ink-soft); line-height: 1.7; }
+.sheet .small a { color: inherit; }
+.sheet h2 { margin: 0 0 6px; }
+.sheet h3 { font-size: 14px; color: var(--ink-soft); margin: 14px 0 4px; }
+.sheet label { display: block; margin: 8px 0; font-size: 15px; }
+.sheet select { font-family: var(--font); font-size: 15px; padding: 6px 8px; border-radius: 8px; margin-left: 6px; }
+.sheet textarea { width: 100%; box-sizing: border-box; font-size: 12px; font-family: monospace; border-radius: 8px; border: 1px solid var(--paper-deep); padding: 6px; }
+.sheet .actions { display: flex; flex-direction: column; gap: 8px; align-items: center; margin-top: 12px; }
+button.ghost.wide { min-width: 240px; }
+details.old { margin-top: 14px; font-size: 12px; color: var(--ink-soft); }
+details.old a { color: inherit; }
+.sheet .due { font-size: 16px; color: var(--ink); background: rgba(184,138,42,.16); border-radius: 10px; padding: 4px 12px; display: inline-block; }
+/* 縮尺と方位 */
+#scale { position: absolute; left: 12px; top: 128px; z-index: 5; pointer-events: none; display: flex; align-items: flex-end; gap: 10px; }
+#scale .north { font-size: 12px; font-weight: 600; color: var(--ink); background: rgba(251, 248, 240, 0.85); border-radius: 8px; width: 24px; text-align: center; padding: 1px 0 3px; line-height: 1.1; }
+#scale .north i { display: block; width: 0; height: 0; margin: 3px auto 1px; border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 9px solid var(--ink); }
+#scale .sb { font-size: 12px; color: var(--ink); background: rgba(251, 248, 240, 0.85); border-radius: 6px; padding: 1px 6px 4px; }
+#scale .sb span { display: block; }
+#scale .sb i { display: block; height: 4px; border: 1.5px solid var(--ink); border-top: none; }
+/* 上部の説明を読みやすく */
+#sub { font-size: 14px; color: var(--ink); opacity: 0.85; }
+/* 通りの始点と終点 */
+.road-end { fill: var(--land); stroke: var(--ink); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.label.endlabel { fill: var(--ink); font-weight: 600; }
+#prompt .big.good { color: var(--good); }
+#prompt .big.miss { color: var(--miss); }
+.label.dist.good { fill: var(--good); }
+.yomi-item { display: inline-flex; align-items: center; gap: 2px; margin-right: 4px; }
+.yomi-item small { font-size: 11px; }
+button.ghost.tiny.x { padding: 0 6px; font-size: 12px; line-height: 1.4; }
+.road-end.near { fill: var(--card); stroke-dasharray: 2 2; }
+.label.endlabel.near { font-weight: 400; fill: var(--ink-soft); }
+
+/* 道路番号 */
+#prompt .ref { font-size: 14px; color: var(--ink-soft); margin-left: 8px; vertical-align: middle; }
+/* 長押しのボタン */
+button.hold { position: relative; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; }
+button.hold::after { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: rgba(184, 138, 42, 0.28); pointer-events: none; }
+button.hold.holding::after { width: 100%; transition: width var(--hold, 2000ms) linear; }
+/* タイトル：プロフィール・単元・称号 */
+.sheet .profile { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: center; font-size: 14px; margin: 6px 0 4px; }
+.sheet .ptitle { font-weight: 600; color: var(--ink); background: rgba(184, 138, 42, 0.18); border-radius: 999px; padding: 2px 12px; }
+.sheet .ptitle.none { font-weight: 400; color: var(--ink-soft); background: none; border: 1px dashed var(--paper-deep); }
+.sheet .center { text-align: center; }
+.sheet .tabs { display: flex; gap: 6px; margin-bottom: 6px; }
+button.tab.on { background: var(--ink); color: var(--card); }
+.ward-box { border: 1px solid var(--paper-deep); border-radius: 12px; padding: 8px; display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.ward-head { display: flex; justify-content: space-between; font-size: 14px; }
+.ward-head span { color: var(--ink-soft); font-size: 12px; }
+button.unit { background: var(--card); color: var(--ink); border: 1px solid var(--paper-deep); box-shadow: none; display: flex; justify-content: space-between; align-items: center; gap: 8px; text-align: left; font-size: 15px; padding: 9px 12px; border-radius: 10px; }
+button.unit small { font-size: 12px; color: var(--ink-soft); white-space: nowrap; }
+button.unit.done { border-color: var(--good); }
+button.unit.done small { color: var(--good); }
+.locked-list, .title-list { display: flex; flex-wrap: wrap; gap: 6px; }
+button.locked { opacity: 0.6; }
+button.locked small { margin-left: 4px; font-size: 10px; }
+button.title-chip.on { background: rgba(184, 138, 42, 0.25); border-color: var(--gold); }
+details.yet { font-size: 13px; color: var(--ink-soft); margin-top: 6px; }
+details.yet ul { margin: 6px 0 0; padding-left: 18px; line-height: 1.7; }
+details.yet .prep-note { margin: 10px 0 2px; font-size: 12px; color: var(--ink-soft); border-top: 1px dashed var(--ink-soft); padding-top: 8px; }
+.sheet .cheer { font-size: 40px; text-align: center; }
+.sheet .cheer-ward { font-size: 15px; background: rgba(61, 122, 74, 0.14); border-radius: 10px; padding: 6px 10px; }
+/* 制覇した区の塗り */
+.paint { fill: var(--good); opacity: 0.16; }
+
+/* 画面より長いシート（PCのタイトルなど）は、上下が切れないようにスクロールさせる */
+#card { overflow-y: auto; align-items: flex-start; }
+#card > .sheet { margin: auto 0; flex-shrink: 0; }
+button.locked.next { opacity: 0.9; border-style: dashed; }
+/* 改札 */
+.exd { fill: var(--card); stroke: #5b6f8a; stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+.exo { fill: var(--card); stroke: #5b6f8a; stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.exo.ask { fill: var(--gold); stroke: var(--ink); }
+.exo.right { fill: var(--good); stroke: #fff; }
+.exo.wrong { fill: var(--miss); stroke: #fff; }
+/* 施設 */
+.fcd { fill: var(--card); stroke: #7a5a8c; stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+.fco { fill: var(--card); stroke: #7a5a8c; stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.fco.ask { fill: var(--gold); stroke: var(--ink); }
+.fco.right { fill: var(--good); stroke: #fff; }
+.fco.wrong { fill: var(--miss); stroke: #fff; }
+/* IC・JCT（六角形） */
+.ico { fill: var(--card); stroke: #2f7d5b; stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.ico.ask { fill: var(--gold); stroke: var(--ink); }
+.ico.right { fill: var(--good); stroke: #fff; }
+.ico.wrong { fill: var(--miss); stroke: #fff; }
+.icd { fill: var(--card); stroke: #2f7d5b; stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+.icd.sharp { fill: #2f7d5b; }
+#map.ic-mode .base-motorway { stroke: #b0706f; stroke-width: 3.4px; }
+
+/* トップの2つのボタン（続きから・復習）。復習がないときは灰色 */
+.a-main { display: flex; flex-direction: column; gap: 8px; align-items: center; }
+.a-main button:disabled { background: #cfc9bd; border-color: #cfc9bd; color: #6d675e; opacity: 1; }
+
+/* 地図は画面より上下左右に1画面ぶん大きく描き、指で動かしている間は transform でずらす（中心を基準） */
+#map { transform-origin: 50% 50%; will-change: transform; background: transparent; }
+/* 画面に固定の下地（周りのかげり）は #app 側に */
+/* 地の色は上の帯と同じ紙の色に（iPhone は画面の上の時計・電池の部分の色を、この色から取る。濃い色だと境目が出ていた） */
+#app { overflow: hidden; background: radial-gradient(ellipse at 50% 40%, transparent 55%, rgba(120, 95, 50, 0.10) 100%), var(--paper); }
+
+/* ---------- 答え合わせの色：画面の上下の帯を染める（正解：緑の地に白い文字／不正解：赤の地に白い文字） ----------
+   上の帯は上から下へ、下の帯は下から上へ伸びて染まる。次の問題では逆に縮んで紙の色に戻る（transform なので滑らか） */
+#top, #bar { isolation: isolate; }
+#top::before, #bar::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  transform: scaleY(0); opacity: 0; will-change: transform, opacity;
+  transition: transform 0.5s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.5s cubic-bezier(0.4, 0, 0.2, 1);
+}
+#top::before { transform-origin: 50% 0; background: linear-gradient(to bottom, var(--tint) 60%, var(--tint0)); }
+#bar::before { transform-origin: 50% 100%; background: linear-gradient(to top, var(--tint) 55%, var(--tint0)); }
+#app[data-tint="ok"] { --tint: rgba(63, 125, 74, 0.96); --tint0: rgba(63, 125, 74, 0); }
+#app[data-tint="ng"] { --tint: rgba(194, 85, 63, 0.96); --tint0: rgba(194, 85, 63, 0); }
+/* 伸びながらフェードインして色が濃くなり、戻るときは縮みながらフェードアウト */
+#app.res-on #top::before, #app.res-on #bar::before { transform: scaleY(1); opacity: 1; transition-duration: 0.65s; }
+/* 文字の色：帯がかぶるにつれて、それぞれの元の色（黒・灰・赤・緑）から白へ。戻るときは逆
+   1つの値（--wash：0%→100%）だけを #app で変化させ、文字はそれぞれ「元の色と白を --wash の割合で混ぜた色」にする。
+   文字ごとに色の変化（transition）を付けると、親の変化を追いかけて遅れる（太字の「完全正解」「名前」などが遅れていた）ので付けない */
+@property --wash { syntax: "<percentage>"; inherits: true; initial-value: 0%; }
+#app { --wash: 0%; transition: --wash 0.5s cubic-bezier(0.4, 0, 0.2, 1); }
+#app.res-on { --wash: 100%; transition-duration: 0.65s; }
+#prompt { --base: var(--ink); }
+#sub { --base: var(--ink-soft); }
+#bar { --base: var(--ink); }
+#prompt .good, #sub .good { --base: var(--good); }
+#prompt .miss, #sub .miss { --base: var(--miss); }
+#prompt .tag, #sub > .yomi-un, #prompt .ref { --base: var(--ink-soft); }
+/* 上の帯の中の文字はすべて（道路番号「都道306号」など、個別に色を決めた文字も）同じ進み方で白へ。漏れがないよう * で全部に当てる */
+#app #prompt, #app #sub, #app #bar, #app #prompt *, #app #sub *, #app #prompt .good, #app #sub .good, #app #prompt .miss, #app #sub .miss,
+#app #prompt .big.good, #app #prompt .big.miss, #app #prompt .tag, #app #sub > .yomi-un {
+  color: color-mix(in srgb, var(--base), #fff var(--wash));
+}
+#app #prompt .tag { border-color: color-mix(in srgb, var(--paper-deep), #fff calc(var(--wash) * 0.7)); }
+#app #sub > .yomi-un { border-color: color-mix(in srgb, var(--base), #fff var(--wash)); }
+/* 4択の選ばなかった選択肢：半透明だと帯の色が透けて読みにくいので、不透明の淡い色に */
+#app.res-on #bar button:disabled:not(.right):not(.wrong) { opacity: 1; background: #e4ded2; border-color: #e4ded2; color: #8b8478; }
+
+
+/* 名前を入力する問題の入力欄とそのまわりは、いつも低くする（開発者の希望。地図を広く見せる） */
+#bar:has(.answer-box) { gap: 4px; padding-top: 4px; }
+.answer-box { gap: 4px; }
+input.answer { font-size: 16px; padding: 6px 10px; border-radius: 10px; } /* 16px 未満だと iPhone が拡大してしまう */
+.answer-box button.primary { font-size: 15px; padding: 6px 14px; border-radius: 10px; }
+.answer-box button.ghost { font-size: 12px; padding: 4px 8px; border-radius: 10px; line-height: 1.2; }
+#bar:has(.answer-box) > .row { gap: 6px; }
+#bar:has(.answer-box) > .row button { font-size: 12px; padding: 4px 10px; border-radius: 9px; }
+/* iPhone でキーボードが出ている間（game.js が #app に kb を付ける）：画面はキーボードの上の見えている範囲に合わせてある。
+   下のすき間（ホームバーぶん）は要らない。「出題位置に戻る」は、目印を自動で真ん中に寄せるので隠す */
+#app.kb #bar { padding: 4px 12px 6px; }
+#app.kb #bar > button.home { display: none; }
+/* 画面の上の時計・電池の部分（iPhone は #app の地の色を使う）も、帯と同じ進み方（--wash）で正解の緑・不正解の赤に染める */
+/* #app の地そのものは染めない（地図の陸の外＝#app の地が見えている所まで青くなっていた）。色は見えない見本（.tintprobe）で計算し、game.js が時計の部分へ写す */
+#app { --tintS: var(--paper); }
+#app .tintprobe { display: none; background-color: color-mix(in srgb, var(--paper), var(--tintS) var(--wash)); }
+#app[data-tint="ok"] { --tintS: rgb(63, 125, 74); }
+#app[data-tint="ng"] { --tintS: rgb(194, 85, 63); }
+/* 文字と印の層（game.js の layoutOv）：地図の上に重ね、画面のピクセルで描く。指の操作は下の地図へ通す。
+   出る・隠れる（縮尺で出す文字、重なって隠す文字）は、ふわっと */
+#ov { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+#ov .ov { transition: opacity 0.25s ease-out; }
+#ov .ov.off { opacity: 0; }
+/* 路線・交わる通りの問題は複数選べる：選んだものは濃い色。答え合わせで、選び忘れた当てはまるものは点線の枠 */
+.choices.multi button.on { background: var(--ink); color: var(--card); border-color: var(--ink); }
+.choices button.right.missed { background: rgba(63, 125, 74, 0.18); color: var(--good); border: 2px dashed var(--good); }
+
+/* 選択肢はできるだけ1行・低く（開発者の希望）。はみ出す名前は game.js の fitChoices が文字を小さくする */
+.choices { gap: 6px; }
+.choices button { font-size: 15px; padding: 9px 6px; border-radius: 11px; white-space: nowrap; overflow: hidden; line-height: 1.3; }
+
+/* 紹介（新しい地点）は青い帯（答え合わせの緑・赤と同じ仕組み） */
+#app[data-tint="new"] { --tint: rgba(52, 98, 160, 0.96); --tint0: rgba(52, 98, 160, 0); --tintS: rgb(52, 98, 160); }
+
+/* 画面の上の時計・電池の部分の色を拾わせるための細い帯（game.js の followStatusColor が色を書き込む）。上の帯の下に隠れる */
+/* 時計〜電池の部分（2026-12-08）：iPhone はこの部分を、画面のいちばん上に固定された要素の地の色で塗る
+   らしい（画面収録からの見立て。問題の画面では紙の色と同じだった）。答え合わせの緑・赤も付くように、
+   いちばん上の前面に高さ1pxの帯（#statusbg）を置いて、帯と同じ色を付ける（followStatusColor） */
+#statusbg { position: fixed; left: 0; right: 0; top: 0; height: 1px; background-color: var(--paper); z-index: 100; pointer-events: none; }
+
+/* 「中断しますか？」 */
+#quitask { position: absolute; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(40, 36, 30, 0.35); backdrop-filter: blur(2px); }
+#quitask .sheet { max-width: 340px; padding: 22px 20px; }
+#quitask .sheet h2 { margin: 0 0 4px; }
+/* 紹介：「新しい〇〇」の下に、名前を中央揃えで1行（改行しない。長い名前は game.js の fitPrompt で文字を小さく） */
+#prompt .pname { white-space: nowrap; overflow: hidden; margin-top: 4px; line-height: 1.25; }
+
+/* ---------- メニュー（2026-12-08 の組み替え）：下のナビ（ホーム／練習／記録／設定） ---------- */
+#card:has(.sheet.menu) { padding-bottom: calc(70px + env(safe-area-inset-bottom)); }
+.sheet.menu { padding: 20px 18px 22px; }
+.sheet.menu h1 { font-size: 28px; }
+.sheet.menu h3 { margin: 18px 0 6px; font-size: 15px; text-align: left; }
+nav.tabbar { position: absolute; left: 0; right: 0; bottom: 0; z-index: 30; display: flex; justify-content: space-around; background: var(--card); border-top: 1px solid var(--paper-deep); padding: 4px 6px calc(env(safe-area-inset-bottom) + 4px); }
+nav.tabbar button.navbtn { flex: 1; background: none; border: none; box-shadow: none; color: var(--ink-soft); display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 6px 0; font-size: 11px; border-radius: 10px; }
+nav.tabbar button.navbtn i { display: block; width: 22px; height: 22px; }
+nav.tabbar button.navbtn i svg { width: 100%; height: 100%; display: block; }
+nav.tabbar button.navbtn.on i svg { stroke-width: 2.1; }
+nav.tabbar button.navbtn.on { color: var(--ink); font-weight: 600; background: rgba(184, 138, 42, 0.14); }
+/* 横スクロールの列（分野のタブ・区のチップ）。スクロールバーは出さない */
+.hscroll { display: flex; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; padding: 2px 2px 6px; }
+.hscroll::-webkit-scrollbar { display: none; }
+.hscroll > button { flex: 0 0 auto; }
+/* 分野のタブ：上に固定（下の一覧をスクロールしても残る） */
+.fieldbar { position: sticky; top: -20px; z-index: 3; background: var(--card); margin: -20px -18px 8px; padding: 12px 14px 8px; border-bottom: 1px solid var(--paper-deep); border-radius: 20px 20px 0 0; }
+button.chip-btn { background: var(--card); color: var(--ink); border: 1.5px solid var(--paper-deep); box-shadow: none; border-radius: 999px; padding: 6px 14px; font-size: 14px; white-space: nowrap; }
+button.chip-btn.on { background: var(--ink); color: var(--card); border-color: var(--ink); }
+button.chip-btn.prep { opacity: 0.45; border-style: dashed; }
+button.chip-btn.small-chip { padding: 4px 12px; font-size: 13px; }
+button.chip-btn.val { display: inline-flex; flex-direction: column; align-items: center; line-height: 1.2; padding: 5px 12px; font-size: 14px; }
+button.chip-btn.val small { font-size: 10px; color: var(--ink-soft); }
+button.chip-btn.val.on small { color: var(--card); opacity: 0.8; }
+button.chip-btn.val.done { opacity: 0.5; }
+.ftrow { display: flex; gap: 6px; justify-content: center; margin: 4px 0 8px; }
+.valrow { margin-bottom: 8px; }
+.pbody .units { display: flex; flex-direction: column; gap: 6px; }
+.pbody .hint, .pbody .fnote { text-align: center; }
+.pbody .fnote { margin: 0 0 4px; color: var(--miss); }
+.prep-box { border: 1.5px dashed var(--paper-deep); border-radius: 12px; padding: 18px 12px; margin: 8px 0; }
+.a-test { margin-top: 18px; }
+.units.recent { display: flex; flex-direction: column; gap: 6px; }
+button.unit em.notyet { display: block; font-style: normal; font-size: 11px; color: var(--miss); }
+/* 記録：区の制覇の進み具合 */
+.wardprog { display: flex; flex-direction: column; gap: 4px; }
+.wardprog .wp { display: grid; grid-template-columns: 6.5em 1fr 4.5em; align-items: center; gap: 8px; font-size: 13px; text-align: left; }
+.wardprog .wp i { display: block; height: 6px; border-radius: 3px; background: var(--paper-deep); overflow: hidden; }
+.wardprog .wp i b { display: block; height: 100%; background: var(--good); }
+.wardprog .wp small { color: var(--ink-soft); text-align: right; }
+.wardprog .wp.done { opacity: 0.55; }
+.testlog { list-style: none; padding: 0; margin: 0; font-size: 13px; }
+.testlog li { display: grid; grid-template-columns: 6em 1fr 4em; gap: 6px; padding: 3px 0; border-bottom: 1px dashed var(--paper-deep); text-align: left; }
+.testlog li b { text-align: right; }
+/* メニューの紙は上に寄せ、画面の高さいっぱいに（タブを切りかえても紙の位置・大きさが跳ねない） */
+/* #card は横並び（flex）だと紙の高さが画面の高さで止まり、長い中身（記録の区の一覧）が紙からはみ出していた。メニューのときは普通の並びにする */
+#card:has(.sheet.menu) { display: block; }
+#card > .sheet.menu { margin: 0 auto; min-height: 100%; box-sizing: border-box; animation: none; }
+
+/* 2026-12-08 の手直し：復習が0件のときは低いボタン、テストは右寄せの小さいボタン、記録の区は3つに分ける、称号に今の値、ホームの区の進捗リング、遊び方 */
+.a-main button.review.empty { padding-top: 6px; padding-bottom: 6px; font-size: 14px; min-height: 0; }
+.a-test { display: flex; justify-content: flex-end; margin-top: 10px; }
+.a-test button { font-size: 13px; padding: 4px 12px; }
+.sheet.menu .progress span { font-size: 15px; line-height: 1.6; }
+.wardprog h4 { margin: 10px 0 2px; font-size: 14px; text-align: left; color: var(--ink-soft); font-weight: 600; }
+.wardprog .wp { font-size: 15px; }
+.wardprog details.wpno { text-align: left; margin-top: 8px; font-size: 14px; color: var(--ink-soft); }
+.wardprog details.wpno summary { font-weight: 600; margin-bottom: 4px; }
+.title-list .title-chip { display: inline-flex; flex-direction: column; align-items: center; border: 1.5px solid var(--gold); background: rgba(184, 138, 42, 0.14); border-radius: 12px; padding: 5px 12px; line-height: 1.25; }
+.title-list .title-chip b { font-size: 14px; }
+.title-list .title-chip small { font-size: 11px; color: var(--ink-soft); }
+details.yet li .cur { margin-left: 6px; font-size: 11px; color: var(--ink-soft); white-space: nowrap; }
+.rings { gap: 10px; padding-bottom: 4px; }
+.rings button.ring { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 1px; background: none; border: none; box-shadow: none; padding: 2px 4px; color: var(--ink); width: 76px; }
+.rings svg { width: 60px; height: 60px; }
+.rings .rbg { fill: none; stroke: var(--paper-deep); stroke-width: 6; }
+.rings .rfg { fill: none; stroke: var(--good); stroke-width: 6; stroke-linecap: round; }
+.rings text { font-size: 13px; fill: var(--ink); font-family: var(--font); }
+.rings span { font-size: 13px; }
+.rings small { font-size: 10px; color: var(--ink-soft); }
+ol.tut { text-align: left; font-size: 15px; line-height: 1.7; padding-left: 1.4em; margin: 10px 0; }
+ol.tut b { margin-right: 4px; }
+/* 駅名ドリル・やりこみ（2026-12-08） */
+button.unit.drill { border-color: var(--accent, #b08a3e); }
+button.unit.drill .drill-sub { display: block; font-style: normal; font-size: 11px; color: var(--ink-soft); }
+.units .deep-h { margin: 14px 0 4px; font-size: 13px; color: var(--ink-soft); }
+.a-test { gap: 8px; }
+.a-test .deep-toggle.on { border-color: var(--accent, #b08a3e); }
+/* 路線の一覧（2026-12-08）：左が学ぶ単元、右が駅名ドリル */
+.units .linerow { display: flex; gap: 6px; align-items: stretch; }
+.units .linerow > button.unit { flex: 1; min-width: 0; }
+button.drill-mini { flex: 0 0 64px; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; font-size: 13px; padding: 4px 2px; border-radius: 10px; background: var(--card); color: var(--ink); border: 1px solid #b08a3e; box-shadow: none; }
+button.drill-mini small { font-size: 10px; color: var(--ink-soft); white-space: nowrap; }
+button.drill-mini small { font-size: 9.5px; letter-spacing: -0.02em; }
+/* 番号の出口の札（2026-12-08）：黄色の四角に番号だけ */
+.exb { fill: #f6c445; stroke: #a07a12; stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.exb-t { fill: #2d2610; font-weight: 600; font-family: var(--font); pointer-events: none; }
+/* 紹介の名前のルビ（2026-12-09） */
+#prompt .pname { padding-top: 6px; }
+#prompt .pname ruby { ruby-position: over; }
+#prompt .pname ruby { ruby-align: center; } /* 読みが長くても名前の字の間を広げない（2026-12-11） */
+#prompt .pname rt { font-size: 0.4em; font-weight: 400; letter-spacing: 0; opacity: 0.92; }
+
+/* 演習・住所即答（2026-12-10） */
+button.chip-btn.ex-chip { border-color: #2f7d5b; color: #2f7d5b; margin-left: 6px; }
+button.chip-btn.ex-chip.on { background: #2f7d5b; color: var(--card); }
+.ex-box h3 { margin: 4px 0; }
+button.ex-lv small { display: block; font-size: 10px; opacity: 0.7; }
+.addr-area { fill: rgba(47, 125, 91, 0.16); stroke: var(--good); stroke-width: 2.5px; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.addr-area.sub { fill: rgba(47, 125, 91, 0.07); stroke-width: 1.5px; }
+.addr-land { fill: rgba(192, 57, 43, 0.05); stroke: var(--miss); stroke-width: 1.5px; stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
+.addr-ban { fill: var(--good); stroke: var(--card); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+
+/* 演習・経路選択（2026-12-10） */
+.rt-box { margin-top: 14px; }
+.rt-trail { fill: none; stroke: #2f6fb5; stroke-width: 5px; opacity: 0.75; vector-effect: non-scaling-stroke; stroke-linecap: round; stroke-linejoin: round; }
+.rt-best { fill: none; stroke: var(--good); stroke-width: 4px; stroke-dasharray: 3 7; vector-effect: non-scaling-stroke; stroke-linecap: round; }
+.rt-optline { fill: none; stroke: var(--gold); stroke-width: 6px; opacity: 0.85; vector-effect: non-scaling-stroke; stroke-linecap: round; }
+.rt-optdot { fill: var(--gold); stroke: var(--card); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.rt-optnum { fill: #fff; font-weight: 700; }
+.rt-car { fill: #2f6fb5; stroke: #fff; stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+.rt-dest { fill: var(--good); stroke: var(--card); stroke-width: 2.5px; vector-effect: non-scaling-stroke; }
+.rt-choices { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
+.rt-choices button.rt-opt { display: flex; align-items: center; gap: 6px; min-width: 30%; flex: 1 1 30%; padding: 8px 10px; text-align: left; }
+.rt-opt small { display: block; font-size: 10px; opacity: 0.7; }
+svg.rt-arrow { width: 24px; height: 24px; flex: none; }
+svg.rt-arrow path { fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+.rt-num { flex: none; width: 18px; height: 18px; border-radius: 50%; background: var(--gold); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+/* 演習・住所から施設（2026-12-10） */
+.fx-box { margin-top: 14px; }
+.deep-tag { font-size: 11px; color: #b08a3e; border: 1px solid #b08a3e; border-radius: 4px; padding: 0 4px; margin-left: 4px; font-weight: normal; }
+.choices button small.fx-addr { display: block; font-size: 10px; opacity: 0.75; font-weight: normal; }

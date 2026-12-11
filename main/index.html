@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>東京人への道</title>
+<!-- ホーム画面に追加したとき、ブラウザの枠なしで開く（アプリに近い見え方） -->
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="東京人への道">
+<meta name="theme-color" content="#f3eee2">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Klee+One:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../style.css?v=m79">
+<link rel="stylesheet" href="../p1/p1.css?v=m79">
+<link rel="stylesheet" href="../p3/x.css?v=m79">
+<link rel="stylesheet" href="main.css?v=m79">
+</head>
+<body>
+<div id="app">
+  <svg id="map" xmlns="http://www.w3.org/2000/svg" aria-label="東京の白地図">
+    <g id="g-outline"></g>
+    <g id="g-land"></g>
+    <g id="g-base"></g>
+    <g id="g-wards"></g>
+    <g id="g-hl"></g>
+    <g id="g-roads"></g>
+    <g id="g-fb"></g>
+    <g id="g-marks"></g>
+    <g id="g-labels"></g>
+  </svg>
+  <!-- 文字と印は、画面のピクセルで描く別の層（拡大・縮小の途中も大きさが変わらない。game.js の layoutOv） -->
+  <svg id="ov" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible;pointer-events:none"><g id="ov-marks"></g><g id="ov-labels"></g></svg>
+
+  <header id="top">
+    <div id="prompt"></div>
+    <div id="sub"></div>
+    <div id="stats"></div>
+  </header>
+
+  <div id="scale" aria-hidden="true"><div class="north"><i></i>N</div><div class="sb"><span></span><i></i></div></div>
+  <div id="toasts" aria-live="polite"></div>
+  <footer id="bar"></footer>
+  <div id="card" hidden></div>
+</div>
+
+<script src="../data/areas.js?v=m79"></script>
+<script src="../data/stations.js?v=m79"></script>
+<script src="../data/station_info.js?v=m79"></script>
+<script src="../p1/data/roads.js?v=m79"></script>
+<script src="../p1/roads_prep.js?v=m79"></script>
+<script src="../p3/data/base.js?v=m79"></script>
+<script src="../p3/data/notes.js?v=m79"></script>
+<script src="data/items.js?v=m79"></script>
+<script src="data/config.js?v=m79"></script>
+<script src="../explain.js?v=m79"></script>
+<script src="../realmap.js?v=m79"></script>
+<script src="norm.js?v=m79"></script>
+<script src="game.js?v=m79"></script>
+<!-- 公開用サイト（github.io）でだけ、電波がなくても遊べるようにする（sw.js） -->
+<script>if ("serviceWorker" in navigator && /\.github\.io$/.test(location.hostname)) navigator.serviceWorker.register("sw.js").catch(function () {});</script>
+</body>
+</html>
