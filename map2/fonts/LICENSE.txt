@@ -1,0 +1,4 @@
+このフォルダの文字の形（.pbf）は、Noto Sans（Google。SIL Open Font License 1.1）から
+OpenMapTiles の fonts（https://github.com/openmaptiles/fonts 、v2.0 の配布）が作ったもの。
+漢字・かなは端末の文字（localIdeographFontFamily）で描くので、ここには入れていない。
+SIL Open Font License 1.1：https://openfontlicense.org/open-font-license-official-text/

@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<title>スマホの大きさで確かめる｜東京人への道</title>
+<!-- パソコンでスマホの画面の大きさを確かめる（2026-12-11）。ゲーム（index.html）を、選んだ機種の大きさの枠に入れて表示する。
+     記録は本番と別（index.html?phone で開き、ゲームが別の保存場所を使う）。時計〜電池の部分（セーフエリア）は再現しない -->
+<style>
+  html, body { margin: 0; height: 100%; background: #3a3632; font-family: system-ui, sans-serif; color: #eee; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; padding: 8px; font-size: 13px; }
+  select, button, label { font: inherit; }
+  select, button { background: #f6f1e6; color: #222; border: 0; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  #stage { display: flex; justify-content: center; align-items: flex-start; height: calc(100% - 52px); overflow: auto; }
+  #phone { transform-origin: top center; border: 12px solid #111; border-radius: 40px; overflow: hidden; background: #000; box-shadow: 0 8px 30px rgba(0,0,0,.5); flex: none; }
+  #phone.sb { border-top-width: 12px; }
+  iframe { display: block; border: 0; background: #fff; }
+  #bar { height: 0; background: #000; color: #fff; font-size: 12px; display: flex; align-items: center; justify-content: space-between; padding: 0 22px; box-sizing: border-box; }
+  #phone.sb #bar { height: 47px; }
+  small { opacity: .7; }
+</style>
+</head>
+<body>
+<header>
+  <label>機種 <select id="dev"></select></label>
+  <button id="rot">縦横</button>
+  <label><input type="checkbox" id="fit" checked> 画面に収める</label>
+  <label><input type="checkbox" id="sb"> 時計の帯を付ける</label>
+  <button id="reload">開き直す</button>
+  <button id="wipe">確認用の記録を消す</button>
+  <small id="info"></small>
+</header>
+<div id="stage"><div id="phone"><div id="bar"><span>9:41</span><span>●●●</span></div><iframe id="f" src="index.html?phone"></iframe></div></div>
+<script>
+  // 幅×高さは CSS の px（Safari の表示領域。ブラウザのアドレスバーなどは含めない、ホーム画面に追加したとき相当）
+  const DEVS = [
+    ["iPhone SE（第3世代）", 375, 667], ["iPhone 13 mini", 375, 812], ["iPhone 13 / 14", 390, 844], ["iPhone 15 / 16", 393, 852],
+    ["iPhone 15 Pro Max / 16 Plus", 430, 932], ["iPhone 16 Pro Max", 440, 956], ["Android（Pixel 7）", 412, 915], ["小さめ Android", 360, 740], ["iPad mini", 744, 1133],
+  ];
+  const $ = id => document.getElementById(id), K = "tokyojin.phone.v1";
+  const st = Object.assign({ dev: 2, land: false, fit: true, sb: false }, JSON.parse(localStorage.getItem(K) || "{}"));
+  DEVS.forEach(([n, w, h], i) => $("dev").add(new Option(`${n}　${w}×${h}`, i)));
+  function apply() {
+    const [n, w0, h0] = DEVS[st.dev] || DEVS[2], w = st.land ? h0 : w0, h = st.land ? w0 : h0;
+    const bar = st.sb && !st.land ? 47 : 0;
+    $("dev").value = st.dev; $("fit").checked = st.fit; $("sb").checked = st.sb;
+    $("phone").classList.toggle("sb", !!bar);
+    Object.assign($("f").style, { width: w + "px", height: (h - bar) + "px" });
+    const outerW = w + 24, outerH = h + 24, avail = $("stage").clientHeight - 16, availW = $("stage").clientWidth - 16;
+    const k = st.fit ? Math.min(1, avail / outerH, availW / outerW) : 1;
+    $("phone").style.transform = `scale(${k})`;
+    $("phone").style.marginBottom = (outerH * (k - 1)) + "px";
+    $("info").textContent = `${w}×${h - bar}px${k < 1 ? `（${Math.round(k * 100)}%で表示）` : ""}`;
+    localStorage.setItem(K, JSON.stringify(st));
+  }
+  $("dev").onchange = e => { st.dev = +e.target.value; apply(); };
+  $("rot").onclick = () => { st.land = !st.land; apply(); };
+  $("fit").onchange = e => { st.fit = e.target.checked; apply(); };
+  $("sb").onchange = e => { st.sb = e.target.checked; apply(); };
+  $("reload").onclick = () => { $("f").src = "index.html?phone&t=" + Date.now(); };
+  // 消すのは確認用の記録だけ（本番の記録 tokyojin.main.v1 には触らない）
+  $("wipe").onclick = () => { if (!confirm("スマホ確認用の記録を消して、はじめからにしますか？（本番の記録はそのまま）")) return; localStorage.removeItem("tokyojin.phonetest.v1"); $("reload").onclick(); };
+  addEventListener("resize", apply);
+  apply();
+</script>
+</body>
+</html>
