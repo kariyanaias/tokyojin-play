@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="robots" content="noindex">
+<title>地図の試作（東京人への道）</title>
+<link rel="stylesheet" href="vendor/maplibre-gl.css">
+<style>
+  html, body { margin: 0; height: 100%; background: #fbf8f0; font-family: "Hiragino Sans", "Noto Sans JP", sans-serif; -webkit-text-size-adjust: 100%; }
+  #map { position: fixed; inset: 0; }
+  #bar { position: fixed; left: 8px; right: 8px; top: max(8px, env(safe-area-inset-top)); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; z-index: 5; }
+  #bar .t { font-size: 13px; color: #3e382f; background: rgba(251, 248, 240, .92); padding: 4px 9px; border-radius: 9px; }
+  #bar button { font: inherit; font-size: 13px; padding: 5px 10px; border-radius: 9px; border: 1px solid rgba(60, 45, 20, .2); background: rgba(251, 248, 240, .92); color: #2a2724; }
+  #info { position: fixed; left: 8px; bottom: max(8px, env(safe-area-inset-bottom)); z-index: 5; font-size: 12px; color: #5d574e; background: rgba(251, 248, 240, .9); padding: 3px 8px; border-radius: 8px; }
+  .maplibregl-ctrl-attrib { font-size: 10px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="bar">
+  <span class="t">地図の試作</span>
+  <button data-go="139.7339,35.5838,16">平和島出入口</button>
+  <button data-go="139.7006,35.6896,15">新宿</button>
+  <button data-go="139.7016,35.6580,16">渋谷</button>
+  <button data-go="139.7671,35.6812,14">東京</button>
+  <button id="off">電波なし用に保存</button>
+</div>
+<div id="info"></div>
+<script src="vendor/maplibre-gl.js"></script>
+<script src="vendor/pmtiles.js"></script>
+<script src="style.js?v=2"></script>
+<script>
+(() => {
+  const base = location.href.replace(/[^/]*([?#].*)?$/, "");
+  const proto = new pmtiles.Protocol();
+  maplibregl.addProtocol("pmtiles", proto.tile);
+  const map = new maplibregl.Map({
+    container: "map", style: window.MAP2_STYLE(base), center: [139.7339, 35.5838], zoom: 15,
+    maxBounds: [[139.50, 35.47], [140.00, 35.86]], minZoom: 9, maxZoom: 19.5,
+    localIdeographFontFamily: '"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Yu Gothic", sans-serif',
+    attributionControl: { compact: true }, dragRotate: true, pitchWithRotate: false, touchPitch: false,
+  });
+  map.touchZoomRotate.enableRotation();
+  map.addControl(new maplibregl.NavigationControl({ showZoom: false, visualizePitch: false }), "top-right");
+  map.addControl(new maplibregl.ScaleControl({ maxWidth: 120, unit: "metric" }), "bottom-right");
+  // 駅の点
+  map.on("load", () => {
+    const c = document.createElement("canvas"); c.width = c.height = 24; const g = c.getContext("2d");
+    g.beginPath(); g.arc(12, 12, 8, 0, Math.PI * 2); g.fillStyle = "#2a2724"; g.fill(); g.lineWidth = 3; g.strokeStyle = "#fbf8f0"; g.stroke();
+    map.addImage("dot", g.getImageData(0, 0, 24, 24), { pixelRatio: 2 });
+  });
+  window.__m = map;
+  const info = document.getElementById("info");
+  const upd = () => { info.textContent = `ズーム ${map.getZoom().toFixed(1)}`; };
+  map.on("move", upd); upd();
+  document.querySelectorAll("[data-go]").forEach(b => b.onclick = () => { const [lon, lat, z] = b.dataset.go.split(",").map(Number); map.flyTo({ center: [lon, lat], zoom: z, bearing: 0 }); });
+  // 電波がない所でも使えるように：地図のデータ（1つのファイル）を端末に保存する（sw.js が保存したものから返す）
+  const off = document.getElementById("off"), DATA = "map2-data-v2"; // sw.js と同じ番号
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+    off.onclick = async () => {
+      off.disabled = true; off.textContent = "保存中…";
+      try {
+        const c = await caches.open(DATA), url = base + "tokyo.pmtiles";
+        if (!(await c.match(url))) { const r = await fetch(url, { cache: "no-store" }); if (!r.ok) throw new Error(r.status); await c.put(url, r); }
+        off.textContent = "保存しました";
+      } catch (e) { off.textContent = "保存できませんでした"; off.disabled = false; }
+    };
+    caches.open(DATA).then(c => c.match(base + "tokyo.pmtiles")).then(r => { if (r) { off.textContent = "保存済み"; off.disabled = true; } });
+  } else off.style.display = "none";
+})();
+</script>
+</body>
+</html>
